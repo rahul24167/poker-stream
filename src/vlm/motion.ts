@@ -30,8 +30,8 @@ export interface MotionStepResult {
 
 export function createDefaultMotionConfig(): MotionConfig {
   return {
-    motionStartMad: 3.0,
-    motionStopMad: 2.0,
+    motionStartMad: 3.6,
+    motionStopMad: 2.9,
     minMotionFrames: 2,
     settleFrames: 5,
     settleMs: 350,
@@ -183,9 +183,9 @@ export class PeelMotionDetector {
         this.state = Number.isFinite(this.lastTriggerMs) ? "settled" : "idle";
       }
     } else if (this.hadMotionSinceTrigger) {
-      // Allow 1 minor hand-tremor frame in the deadband without erasing settle progress.
+      // Allow up to 3 minor hand-tremor frames in the deadband without erasing settle progress.
       this.deadbandFrames++;
-      if (this.deadbandFrames >= 2) {
+      if (this.deadbandFrames >= 4) {
         this.stillFrames = 0;
         this.settleStartMs = null;
         this.state = "moving";

@@ -181,22 +181,22 @@ function saveSettings(): void {
 
 function applyMotionSensitivity(level: "sensitive" | "balanced" | "strict"): void {
   if (level === "sensitive") {
-    motionDetector.cfg.motionStartMad = 1.8;
-    motionDetector.cfg.motionStopMad = 1.1;
+    motionDetector.cfg.motionStartMad = 2.8;
+    motionDetector.cfg.motionStopMad = 2.4;
     motionDetector.cfg.minMotionFrames = 1;
     motionDetector.cfg.settleFrames = 4;
     motionDetector.cfg.settleMs = 280;
     motionDetector.cfg.minCooldownMs = 2000;
   } else if (level === "strict") {
-    motionDetector.cfg.motionStartMad = 4.5;
-    motionDetector.cfg.motionStopMad = 2.2;
+    motionDetector.cfg.motionStartMad = 5.0;
+    motionDetector.cfg.motionStopMad = 3.3;
     motionDetector.cfg.minMotionFrames = 2;
     motionDetector.cfg.settleFrames = 7;
     motionDetector.cfg.settleMs = 500;
     motionDetector.cfg.minCooldownMs = 3500;
   } else {
-    motionDetector.cfg.motionStartMad = 3.0;
-    motionDetector.cfg.motionStopMad = 2.0;
+    motionDetector.cfg.motionStartMad = 3.6;
+    motionDetector.cfg.motionStopMad = 2.9;
     motionDetector.cfg.minMotionFrames = 2;
     motionDetector.cfg.settleFrames = 5;
     motionDetector.cfg.settleMs = 350;
