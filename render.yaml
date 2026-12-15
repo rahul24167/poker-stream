@@ -3,7 +3,7 @@ services:
     name: poker-stream
     runtime: node
     plan: free
-    buildCommand: npm ci && npm run build
+    buildCommand: npm ci --include=dev && npm run build
     startCommand: node dist/server/server/index.js
     healthCheckPath: /api/health
     envVars:
