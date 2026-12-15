@@ -159,7 +159,8 @@ export function parseAndNormalizeVlmResponse(
     if (!rank || !suit) continue;
 
     const confNum = Number(rec.confidence);
-    const confidence = Number.isFinite(confNum) ? Math.max(0, Math.min(1, confNum)) : 0.85;
+    const scaledConf = Number.isFinite(confNum) && confNum > 1 && confNum <= 100 ? confNum / 100 : confNum;
+    const confidence = Number.isFinite(scaledConf) ? Math.max(0, Math.min(1, scaledConf)) : 0.85;
     const boxNorm = normalizeBoxNorm(rec.boxNorm);
 
     const key = `${rank}:${suit}`;
