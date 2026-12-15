@@ -167,13 +167,14 @@ function makePred(
   accepted: boolean,
   rankScore: number,
   suitScore: number,
-  confidence: number
+  confidence: number,
+  cornerBox = { x: 20, y: 20, w: 30, h: 60 }
 ): CardPrediction {
   return {
     candidate: {
-      cornerBox: { x: 0, y: 0, w: 30, h: 60 },
-      rankBox: { x: 0, y: 0, w: 20, h: 30 },
-      suitBox: { x: 0, y: 32, w: 20, h: 24 },
+      cornerBox,
+      rankBox: { x: cornerBox.x, y: cornerBox.y, w: 20, h: 30 },
+      suitBox: { x: cornerBox.x, y: cornerBox.y + 32, w: 20, h: 24 },
       rankMask: { width: 1, height: 1, data: new Uint8Array([255]) },
       suitMask: { width: 1, height: 1, data: new Uint8Array([255]) },
       isRed: false,
@@ -193,6 +194,28 @@ function makePred(
 }
 
 describe("CardCornerGate", () => {
+  it("rejects border slivers, low-conf noise, and static background without peel motion", () => {
+    const gate = new CardCornerGate();
+    // 12x36 edge sliver at x=0 with conf=0.59 (like background shadow/curtain)
+    const edgeNoise = evaluateCvPredictions(
+      [makePred(true, 0.61, 0.56, 0.59, { x: 0, y: 10, w: 12, h: 36 })],
+      3.5,
+      560,
+      315
+    );
+    expect(edgeNoise.hasCorner).toBe(false);
+
+    // Valid interior box but completely static (MAD=0.5, no recent peel motion)
+    const staticBg = evaluateCvPredictions(
+      [makePred(true, 0.85, 0.9, 0.88, { x: 100, y: 40, w: 40, h: 80 })],
+      0.5,
+      560,
+      315
+    );
+    expect(staticBg.hasCorner).toBe(true);
+    expect(gate.update(staticBg, 1000)).toMatchObject({ state: "watching", shouldTrigger: false });
+  });
+
   it("ignores face-down / low-score predictions and triggers on peak burst of lifted cards", () => {
     const gate = new CardCornerGate({
       burstWindowMs: 400,

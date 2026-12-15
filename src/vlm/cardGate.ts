@@ -19,6 +19,7 @@ export interface CardGateFrameSignal {
   shapeCount: number;
   maxConfidence: number;
   score: number;
+  mad: number;
 }
 
 export interface CardGateStepResult {
@@ -38,17 +39,32 @@ export function createDefaultCardGateConfig(): CardGateConfig {
   };
 }
 
+function isPlausibleCorner(
+  pred: CardPrediction,
+  frameW?: number,
+  frameH?: number
+): boolean {
+  const { x, y, w, h } = pred.candidate.cornerBox;
+  if (w < 16 || h < 24) return false;
+  if (frameW !== undefined && (x < 4 || x + w > frameW - 4)) return false;
+  if (frameH !== undefined && (y < 4 || y + h > frameH - 4)) return false;
+  return true;
+}
+
 /**
  * Evaluate pure-TS CV predictions to distinguish real lifted card corners from
- * face-down patterned card backs or gripping hands.
+ * face-down patterned card backs, gripping hands, or frame-border background edges.
  */
 export function evaluateCvPredictions(
   predictions: readonly CardPrediction[],
-  mad: number
+  mad: number,
+  frameWidth?: number,
+  frameHeight?: number
 ): CardGateFrameSignal {
-  const accepted = predictions.filter((p) => p.accepted);
-  const shapeMatched = predictions.filter(
-    (p) => !p.accepted && p.rankScore >= 0.5 && p.suitScore >= 0.52 && p.confidence >= 0.53
+  const plausible = predictions.filter((p) => isPlausibleCorner(p, frameWidth, frameHeight));
+  const accepted = plausible.filter((p) => p.accepted && p.confidence >= 0.62);
+  const shapeMatched = plausible.filter(
+    (p) => !p.accepted && p.rankScore >= 0.5 && p.suitScore >= 0.55 && p.confidence >= 0.55
   );
 
   let maxConfidence = 0;
@@ -59,7 +75,8 @@ export function evaluateCvPredictions(
     if (p.confidence > maxConfidence) maxConfidence = p.confidence;
   }
 
-  const hasCorner = accepted.length > 0 || shapeMatched.length > 0;
+  // Require either a confident accepted corner (>=0.62) or at least 2 shape-matched corners
+  const hasCorner = accepted.length >= 1 || shapeMatched.length >= 2;
   const score = hasCorner
     ? accepted.length * 2.5 +
       shapeMatched.length * 1.2 +
@@ -73,13 +90,15 @@ export function evaluateCvPredictions(
     shapeCount: shapeMatched.length,
     maxConfidence,
     score,
+    mad,
   };
 }
 
 /**
  * Pure TypeScript peel-corner gate + short peak-burst selector.
- * Ignores face-down hands, starts a short burst when a lifted card corner appears,
- * and emits `shouldTrigger: true` for the highest-scoring peak frame.
+ * Ignores static background edges and face-down hands, requires recent peel motion,
+ * starts a short burst when a lifted card corner appears, and emits `shouldTrigger: true`
+ * for the highest-scoring peak frame.
  */
 export class CardCornerGate {
   private state: CardGateState = "watching";
@@ -89,6 +108,7 @@ export class CardCornerGate {
   private burstStartMs = 0;
   private bestScore = -Infinity;
   private lastTriggerMs = -Infinity;
+  private lastMotionMs = -Infinity;
 
   constructor(public readonly cfg: CardGateConfig = createDefaultCardGateConfig()) {}
 
@@ -100,6 +120,7 @@ export class CardCornerGate {
     this.burstStartMs = 0;
     this.bestScore = -Infinity;
     this.lastTriggerMs = -Infinity;
+    this.lastMotionMs = -Infinity;
   }
 
   public getState(): CardGateState {
@@ -111,10 +132,15 @@ export class CardCornerGate {
     nowMs: number,
     canTrigger = true
   ): CardGateStepResult {
+    if (signal.mad >= 2.2) {
+      this.lastMotionMs = nowMs;
+    }
+
     if (this.state === "watching") {
-      if (signal.hasCorner) {
+      const hadRecentMotion = nowMs - this.lastMotionMs <= 2000;
+      if (signal.hasCorner && hadRecentMotion) {
         this.hitStreak++;
-        const strongImmediate = signal.acceptedCount >= 1 && signal.maxConfidence >= 0.62;
+        const strongImmediate = signal.acceptedCount >= 1 && signal.maxConfidence >= 0.72;
         if (strongImmediate || this.hitStreak >= this.cfg.minHitsToStart) {
           this.state = "bursting";
           this.burstStartMs = nowMs;

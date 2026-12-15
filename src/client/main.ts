@@ -143,7 +143,7 @@ let lastGateStep: CardGateStepResult = {
   shouldTrigger: false,
   captureBest: false,
   resetBest: false,
-  signal: { hasCorner: false, acceptedCount: 0, shapeCount: 0, maxConfidence: 0, score: 0 },
+  signal: { hasCorner: false, acceptedCount: 0, shapeCount: 0, maxConfidence: 0, score: 0, mad: 0 },
 };
 
 function loadSettings(): SavedSettings {
@@ -702,7 +702,7 @@ function evaluateCardGateOnFrame(
   cvCtx.drawImage(workCanvas, roi.x, roi.y, roi.w, roi.h, 0, 0, outW, outH);
   const imgData = cvCtx.getImageData(0, 0, outW, outH);
   const res = analyzeFrame({ width: outW, height: outH, data: imgData.data }, cvCfg, cvRecognizer);
-  const signal = evaluateCvPredictions(res.predictions, mad);
+  const signal = evaluateCvPredictions(res.predictions, mad, outW, outH);
   return cardGate.update(signal, nowMs, !isIdentifying);
 }
 
