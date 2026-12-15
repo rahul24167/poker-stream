@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Poker Stream — OBS Hole-Card Overlay</title>
+    <link rel="stylesheet" href="./overlay.css" />
+  </head>
+  <body>
+    <div id="overlayRoot" class="overlay-stage pos-bottom-left">
+      <div id="broadcastPill" class="broadcast-pill is-hidden">
+        <div id="playerHeader" class="player-header">
+          <span class="live-dot"></span>
+          <span id="playerNameText" class="player-name">HERO</span>
+        </div>
+        <div id="cardsRow" class="cards-row"></div>
+      </div>
+    </div>
+    <script type="module" src="./overlay.ts"></script>
+  </body>
+</html>

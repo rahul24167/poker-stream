@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Poker Stream — AI Peel Vision Detector</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="badge">AI</span>
+        <h1>Poker Hole-Card Detector</h1>
+        <span class="sub">Peel Motion Trigger + Vision AI</span>
+      </div>
+      <div class="stats" id="statsBar">
+        <span id="fpsReadout">FPS: --</span>
+        <span id="motionReadout">Motion: Idle</span>
+        <span id="aiMsReadout">AI: -- ms</span>
+        <span id="providerReadout">Provider: --</span>
+      </div>
+    </header>
+
+    <section class="controls">
+      <div class="control-group">
+        <label for="cameraSelect">Camera</label>
+        <select id="cameraSelect"></select>
+        <button id="toggleCameraBtn" class="btn primary">Start Camera</button>
+      </div>
+
+      <div class="control-group">
+        <label class="btn secondary file-btn">
+          Test Image
+          <input type="file" id="imageInput" accept="image/*" hidden />
+        </label>
+        <button id="identifyNowBtn" class="btn primary" disabled>Identify Now (AI)</button>
+        <button id="freezeBtn" class="btn secondary" disabled>Freeze Frame</button>
+        <button id="resetHandBtn" class="btn secondary">Reset Hand</button>
+      </div>
+
+      <div class="control-group">
+        <button id="drawRoiBtn" class="btn secondary">Set Peel Zone</button>
+        <button id="clearRoiBtn" class="btn secondary" hidden>Clear Zone</button>
+        <label class="checkbox-label">
+          <input type="checkbox" id="autoSettleEl" checked />
+          Auto on Peel Settle
+        </label>
+      </div>
+    </section>
+
+    <main class="workspace">
+      <div class="stage-pane">
+        <div class="canvas-wrap">
+          <canvas id="mainCanvas" width="1024" height="576"></canvas>
+          <div class="empty-hint" id="emptyHint">
+            Select a USB webcam and click <strong>Start Camera</strong>, or upload a card photo via <strong>Test Image</strong>.
+            <br />Tip: Click <strong>Set Peel Zone</strong> to crop tightly around your card-peel spot for best AI accuracy.
+          </div>
+        </div>
+        <video id="videoEl" autoplay playsinline muted hidden></video>
+      </div>
+
+      <aside class="side-pane">
+        <section class="panel">
+          <div class="panel-head">
+            <h2>Identified Hole Cards</h2>
+            <span id="handStateBadge" class="status-pill">Idle</span>
+          </div>
+          <p class="hint" id="aiStatusMsg">Waiting for a peeled hand or Test Image...</p>
+          <div class="card-slots" id="confirmedCards">
+            <div class="empty-cards">Waiting for card peel...</div>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <h2>OBS Broadcast Overlay</h2>
+            <span id="obsViewersBadge" class="status-pill">0 OBS</span>
+          </div>
+          <p class="hint" id="obsBroadcastStatus">On Air: Hidden · 0s delay</p>
+          <div class="cal-form">
+            <label class="checkbox-label small-check">
+              <input type="checkbox" id="autoSendObsEl" checked />
+              Auto-send identified cards &amp; resets to OBS
+            </label>
+            <div class="btn-row">
+              <button id="sendObsBtn" class="btn secondary small" disabled>Send to OBS</button>
+              <button id="clearObsBtn" class="btn danger small">Clear Now</button>
+              <button id="copyObsUrlBtn" class="btn secondary small">Copy URL</button>
+              <a id="openObsPreviewLink" class="btn secondary small link-btn" href="/overlay" target="_blank" rel="noopener">Preview ↗</a>
+            </div>
+            <div class="cal-row">
+              <label for="obsPlayerName">Player</label>
+              <input id="obsPlayerName" type="text" placeholder="Hero (blank hides label)" />
+            </div>
+            <div class="cal-row-split">
+              <div class="cal-row">
+                <label for="obsDelaySec">Delay (s)</label>
+                <input id="obsDelaySec" type="number" min="0" max="600" step="1" value="0" />
+              </div>
+              <div class="cal-row">
+                <label for="obsScale">Scale</label>
+                <select id="obsScale">
+                  <option value="0.75">0.75x</option>
+                  <option value="1" selected>1.0x</option>
+                  <option value="1.25">1.25x</option>
+                  <option value="1.5">1.5x</option>
+                </select>
+              </div>
+            </div>
+            <div class="cal-row">
+              <label for="obsPosition">Position</label>
+              <select id="obsPosition">
+                <option value="bottom-left">Bottom Left</option>
+                <option value="bottom-center">Bottom Center</option>
+                <option value="bottom-right">Bottom Right</option>
+                <option value="top-left">Top Left</option>
+                <option value="top-right">Top Right</option>
+              </select>
+            </div>
+            <div class="check-pair">
+              <label class="checkbox-label small-check">
+                <input type="checkbox" id="obsFourColor" />
+                4-Color Deck
+              </label>
+              <label class="checkbox-label small-check">
+                <input type="checkbox" id="obsShowBacks" />
+                Card Backs When Empty
+              </label>
+            </div>
+            <div id="obsCopyHint" class="cal-status"></div>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <h2>Peel Trigger &amp; Crop Sent to AI</h2>
+            <span id="cropDimsLabel" class="hint-inline">--</span>
+          </div>
+          <div class="motion-meter-wrap">
+            <div class="motion-meter-track">
+              <div id="motionMeterBar" class="motion-meter-fill"></div>
+            </div>
+            <span id="motionMadText" class="motion-mad">MAD 0.0</span>
+          </div>
+          <div class="crop-preview-wrap">
+            <canvas id="cropPreviewCanvas" width="280" height="160"></canvas>
+            <div id="cropEmptyHint" class="crop-empty">No frame sent yet</div>
+          </div>
+        </section>
+
+        <section class="panel">
+          <h2>AI Vision Provider</h2>
+          <p class="hint">
+            Supports <strong>Gemini API</strong>, local <strong>Ollama</strong> (<code>qwen2.5vl</code> / <code>moondream</code>), or any <strong>OpenAI-compatible</strong> server (LM Studio, vLLM, OpenAI).
+          </p>
+          <div class="cal-form">
+            <div class="cal-row">
+              <label for="vlmProvider">Provider</label>
+              <select id="vlmProvider">
+                <option value="gemini">Gemini API</option>
+                <option value="ollama">Ollama (Local)</option>
+                <option value="openai">OpenAI / Local Compatible</option>
+              </select>
+            </div>
+            <div class="cal-row">
+              <label for="vlmModel">Model</label>
+              <input id="vlmModel" type="text" placeholder="gemini-2.5-flash" />
+            </div>
+            <div class="cal-row">
+              <label for="vlmBaseUrl">Base URL</label>
+              <input id="vlmBaseUrl" type="text" placeholder="https://generativelanguage.googleapis.com" />
+            </div>
+            <div class="cal-row">
+              <label for="vlmApiKey">API Key</label>
+              <input id="vlmApiKey" type="password" autocomplete="off" placeholder="Optional if set in server env" />
+            </div>
+            <div class="cal-row">
+              <label for="motionSensitivity">Motion</label>
+              <select id="motionSensitivity">
+                <option value="sensitive">Sensitive (subtle peels)</option>
+                <option value="balanced" selected>Balanced (default)</option>
+                <option value="strict">Strict (noisy lighting)</option>
+              </select>
+            </div>
+            <label class="checkbox-label small-check">
+              <input type="checkbox" id="rememberKeyEl" />
+              Remember API key in browser storage
+            </label>
+            <div id="vlmConfigHint" class="cal-status"></div>
+          </div>
+        </section>
+      </aside>
+    </main>
+
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>
