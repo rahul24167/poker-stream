@@ -123,6 +123,39 @@ describe("PeelMotionDetector", () => {
     // Continued stillness must not re-trigger
     expect(det.update(rightCard, roi, 1500).shouldTrigger).toBe(false);
   });
+
+  it("rejects single-frame flicker, enforces settleMs, and holds settling while busy", () => {
+    const det = new PeelMotionDetector({
+      motionStartMad: 4,
+      motionStopMad: 2,
+      minMotionFrames: 2,
+      settleFrames: 2,
+      settleMs: 300,
+      minCooldownMs: 1000,
+      gridW: 16,
+      gridH: 12,
+    });
+
+    const base = makeSolidFrame(80, 60, 40);
+    // Subtle 1-frame flicker (< 1.8 * motionStartMad) must NOT enter moving
+    const mild = makeSolidFrame(80, 60, 46); // MAD = 6 (>= 4, < 7.2)
+    expect(det.update(base, null, 0).state).toBe("idle");
+    expect(det.update(mild, null, 50).state).toBe("idle");
+    expect(det.update(mild, null, 100).shouldTrigger).toBe(false);
+    expect(det.update(mild, null, 500).shouldTrigger).toBe(false);
+
+    // Sustained 2-frame peel motion -> settling -> hold while canTrigger=false -> trigger when free
+    const peel = makeSolidFrame(80, 60, 200);
+    expect(det.update(peel, null, 600).state).toBe("moving");
+    expect(det.update(base, null, 650).state).toBe("moving");
+    expect(det.update(base, null, 700)).toMatchObject({ state: "settling", shouldTrigger: false });
+    // Enough frames (2) at 750ms, but settleMs (300ms) not met yet
+    expect(det.update(base, null, 750)).toMatchObject({ state: "settling", shouldTrigger: false });
+    // Elapsed 400ms >= 300ms, but busy (canTrigger=false): must stay settling without dropping trigger
+    expect(det.update(base, null, 1100, false)).toMatchObject({ state: "settling", shouldTrigger: false });
+    // Once canTrigger becomes true, trigger fires immediately
+    expect(det.update(base, null, 1150, true)).toMatchObject({ state: "settled", shouldTrigger: true });
+  });
 });
 
 describe("VLM Provider Adapters", () => {

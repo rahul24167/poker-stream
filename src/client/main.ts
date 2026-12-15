@@ -109,6 +109,8 @@ let isIdentifying = false;
 let activeAbortController: AbortController | null = null;
 let lastCards: VlmCardResult[] = [];
 let lastCardRoi: Box | null = null;
+let bestSettleFrame: { width: number; height: number; data: Uint8ClampedArray } | null = null;
+let bestSettleMad = Infinity;
 let latestOverlaySnap: OverlayControlSnapshot | null = null;
 let obsCountdownTimer: number | null = null;
 let lastMotionStep: MotionStepResult = {
@@ -179,15 +181,24 @@ function applyMotionSensitivity(level: "sensitive" | "balanced" | "strict"): voi
   if (level === "sensitive") {
     motionDetector.cfg.motionStartMad = 2.8;
     motionDetector.cfg.motionStopMad = 1.5;
-    motionDetector.cfg.settleFrames = 5;
+    motionDetector.cfg.minMotionFrames = 2;
+    motionDetector.cfg.settleFrames = 6;
+    motionDetector.cfg.settleMs = 300;
+    motionDetector.cfg.minCooldownMs = 3000;
   } else if (level === "strict") {
     motionDetector.cfg.motionStartMad = 7.5;
     motionDetector.cfg.motionStopMad = 3.0;
-    motionDetector.cfg.settleFrames = 8;
+    motionDetector.cfg.minMotionFrames = 3;
+    motionDetector.cfg.settleFrames = 10;
+    motionDetector.cfg.settleMs = 650;
+    motionDetector.cfg.minCooldownMs = 4000;
   } else {
     motionDetector.cfg.motionStartMad = 4.5;
     motionDetector.cfg.motionStopMad = 2.2;
-    motionDetector.cfg.settleFrames = 6;
+    motionDetector.cfg.minMotionFrames = 2;
+    motionDetector.cfg.settleFrames = 8;
+    motionDetector.cfg.settleMs = 450;
+    motionDetector.cfg.minCooldownMs = 3500;
   }
 }
 
@@ -404,31 +415,33 @@ function renderStageCanvas(): void {
     ctx.restore();
   }
 
-  // Draw AI card boxes if provided
+  // Draw AI card boxes if provided and not mid-request
   const roi = lastCardRoi ?? computeRoiRect(width, height, settings.roiNorm);
-  for (const card of lastCards) {
-    if (!card.boxNorm) continue;
-    const [bx0, by0, bx1, by1] = card.boxNorm;
-    const x = roi.x + bx0 * roi.w;
-    const y = roi.y + by0 * roi.h;
-    const w = (bx1 - bx0) * roi.w;
-    const h = (by1 - by0) * roi.h;
-    const sym = SUIT_UNICODE[card.suit];
-    const label = `${card.rank}${sym} ${Math.round(card.confidence * 100)}%`;
+  if (!isIdentifying) {
+    for (const card of lastCards) {
+      if (!card.boxNorm) continue;
+      const [bx0, by0, bx1, by1] = card.boxNorm;
+      const x = roi.x + bx0 * roi.w;
+      const y = roi.y + by0 * roi.h;
+      const w = (bx1 - bx0) * roi.w;
+      const h = (by1 - by0) * roi.h;
+      const sym = SUIT_UNICODE[card.suit];
+      const label = `${card.rank}${sym} ${Math.round(card.confidence * 100)}%`;
 
-    ctx.save();
-    ctx.strokeStyle = "#22c55e";
-    ctx.lineWidth = 3;
-    ctx.strokeRect(x, y, w, h);
+      ctx.save();
+      ctx.strokeStyle = "#22c55e";
+      ctx.lineWidth = 3;
+      ctx.strokeRect(x, y, w, h);
 
-    ctx.font = "bold 15px system-ui, sans-serif";
-    const textW = ctx.measureText(label).width + 12;
-    const ty = Math.max(22, y - 4);
-    ctx.fillStyle = "rgba(0, 0, 0, 0.8)";
-    ctx.fillRect(x, ty - 18, textW, 22);
-    ctx.fillStyle = "#4ade80";
-    ctx.fillText(label, x + 6, ty - 2);
-    ctx.restore();
+      ctx.font = "bold 15px system-ui, sans-serif";
+      const textW = ctx.measureText(label).width + 12;
+      const ty = Math.max(22, y - 4);
+      ctx.fillStyle = "rgba(0, 0, 0, 0.8)";
+      ctx.fillRect(x, ty - 18, textW, 22);
+      ctx.fillStyle = "#4ade80";
+      ctx.fillText(label, x + 6, ty - 2);
+      ctx.restore();
+    }
   }
 
   // Top-left live HUD pill
@@ -458,9 +471,14 @@ function renderStageCanvas(): void {
   ctx.restore();
 }
 
-function captureCropBase64(): { base64: string; roi: Box } | null {
-  if (!lastFrameRgba) return null;
-  const { width, height, data } = lastFrameRgba;
+function captureCropBase64(frameOverride?: {
+  width: number;
+  height: number;
+  data: Uint8ClampedArray;
+}): { base64: string; roi: Box } | null {
+  const srcFrame = frameOverride ?? lastFrameRgba;
+  if (!srcFrame) return null;
+  const { width, height, data } = srcFrame;
   const roi = computeRoiRect(width, height, settings.roiNorm);
 
   // Put full frame on workCanvas (if static image) then crop cleanly to roi
@@ -493,19 +511,25 @@ function captureCropBase64(): { base64: string; roi: Box } | null {
   return { base64: dataUrl, roi };
 }
 
-async function identifyCurrentFrame(triggerReason: string): Promise<void> {
-  if (isIdentifying || !lastFrameRgba) return;
-  const captured = captureCropBase64();
+async function identifyCurrentFrame(
+  triggerReason: string,
+  frameOverride?: { width: number; height: number; data: Uint8ClampedArray }
+): Promise<void> {
+  if (isIdentifying || (!frameOverride && !lastFrameRgba)) return;
+  const captured = captureCropBase64(frameOverride);
   if (!captured) return;
 
   const epochAtStart = handEpoch;
+  const prevConfirmedCards = lastCards;
   const controller = new AbortController();
   activeAbortController = controller;
   isIdentifying = true;
   identifyNowBtn.disabled = true;
-  lastCards = [];
-  lastCardRoi = null;
-  renderIdentifiedCards([]);
+  if (triggerReason !== "peel settled" || prevConfirmedCards.length === 0) {
+    lastCards = [];
+    lastCardRoi = null;
+    renderIdentifiedCards([]);
+  }
   setBadge("AI Reading...", "reading");
   aiStatusMsg.textContent = `Sending crop (${triggerReason}) to ${settings.provider}...`;
   renderStageCanvas();
@@ -533,25 +557,33 @@ async function identifyCurrentFrame(triggerReason: string): Promise<void> {
       throw new Error(errMsg);
     }
 
-    lastCards = json.cards;
-    lastCardRoi = captured.roi;
     aiMsReadout.textContent = `AI: ${json.durationMs.toFixed(0)} ms`;
-    renderIdentifiedCards(json.cards);
-
-    if (settings.autoSendObs) {
-      if (json.cards.length > 0) {
-        void publishOverlayCards(json.cards);
-      } else {
-        void resetOverlayHand(false);
-      }
-    }
 
     if (json.cards.length > 0) {
+      lastCards = json.cards;
+      lastCardRoi = captured.roi;
+      renderIdentifiedCards(json.cards);
+      if (settings.autoSendObs) {
+        void publishOverlayCards(json.cards);
+      }
       setBadge(`${json.cards.length} Card${json.cards.length > 1 ? "s" : ""}`, "confirmed");
       aiStatusMsg.textContent = json.notes
         ? `${json.provider}/${json.model} · ${json.notes}`
         : `Confirmed via ${json.provider}/${json.model} (${triggerReason}).`;
+    } else if (triggerReason === "peel settled" && prevConfirmedCards.length > 0) {
+      // Player laid cards back down face-down after peeking: preserve confirmed hand and OBS overlay.
+      lastCards = prevConfirmedCards;
+      lastCardRoi = null;
+      renderIdentifiedCards(prevConfirmedCards);
+      setBadge(`${prevConfirmedCards.length} Card${prevConfirmedCards.length > 1 ? "s" : ""}`, "confirmed");
+      aiStatusMsg.textContent = "Card backs/table after peel · Keeping confirmed hand (click Reset Hand for next).";
     } else {
+      lastCards = [];
+      lastCardRoi = null;
+      renderIdentifiedCards([]);
+      if (settings.autoSendObs) {
+        void resetOverlayHand(false);
+      }
       setBadge("No Cards", "idle");
       aiStatusMsg.textContent = json.notes
         ? `No cards detected · ${json.notes}`
@@ -599,12 +631,30 @@ function liveLoop(): void {
         fpsReadout.textContent = `FPS: ${smoothedFps.toFixed(1)}`;
       }
 
-      lastMotionStep = motionDetector.update(lastFrameRgba, settings.roiNorm, now);
+      lastMotionStep = motionDetector.update(lastFrameRgba, settings.roiNorm, now, !isIdentifying);
+      if (lastMotionStep.state === "moving" || lastMotionStep.state === "idle") {
+        bestSettleFrame = null;
+        bestSettleMad = Infinity;
+      } else if (
+        (lastMotionStep.state === "settling" || lastMotionStep.shouldTrigger) &&
+        lastMotionStep.mad <= bestSettleMad
+      ) {
+        bestSettleMad = lastMotionStep.mad;
+        bestSettleFrame = {
+          width: lastFrameRgba.width,
+          height: lastFrameRgba.height,
+          data: new Uint8ClampedArray(lastFrameRgba.data),
+        };
+      }
+
       updateMotionUi(lastMotionStep);
       renderStageCanvas();
 
       if (settings.autoSettle && lastMotionStep.shouldTrigger && !isIdentifying) {
-        void identifyCurrentFrame("peel settled");
+        const sharpest = bestSettleFrame ?? lastFrameRgba;
+        bestSettleFrame = null;
+        bestSettleMad = Infinity;
+        void identifyCurrentFrame("peel settled", sharpest);
       }
     }
   }
@@ -674,6 +724,8 @@ async function startCamera(): Promise<void> {
   freezeBtn.textContent = "Freeze Frame";
   toggleCameraBtn.textContent = "Stop Camera";
   emptyHint.classList.add("hidden");
+  bestSettleFrame = null;
+  bestSettleMad = Infinity;
   motionDetector.reset();
   if (rafId === null) rafId = requestAnimationFrame(liveLoop);
 }
@@ -688,6 +740,8 @@ function stopCamera(): void {
     activeStream = null;
   }
   videoEl.srcObject = null;
+  bestSettleFrame = null;
+  bestSettleMad = Infinity;
   toggleCameraBtn.textContent = "Start Camera";
   freezeBtn.disabled = true;
 }
@@ -702,6 +756,8 @@ function resetHandState(syncObs = true): void {
   identifyNowBtn.disabled = !lastFrameRgba;
   lastCards = [];
   lastCardRoi = null;
+  bestSettleFrame = null;
+  bestSettleMad = Infinity;
   motionDetector.reset();
   renderIdentifiedCards([]);
   setBadge("Idle", "idle");

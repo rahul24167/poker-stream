@@ -7,8 +7,12 @@ export interface MotionConfig {
   motionStartMad: number;
   /** Mean luma diff (0..255) below which a frame counts as settled/still. */
   motionStopMad: number;
+  /** Consecutive motion frames required to enter moving state (rejects 1-frame flicker). */
+  minMotionFrames?: number;
   /** Number of consecutive still frames after movement before triggering AI identification. */
   settleFrames: number;
+  /** Minimum elapsed still duration (ms) before triggering, independent of camera FPS. */
+  settleMs?: number;
   /** Minimum delay (ms) between automatic AI triggers. */
   minCooldownMs: number;
   /** Downsampled probe grid dimensions inside the Peel Zone. */
@@ -28,8 +32,10 @@ export function createDefaultMotionConfig(): MotionConfig {
   return {
     motionStartMad: 4.5,
     motionStopMad: 2.2,
-    settleFrames: 6,
-    minCooldownMs: 1500,
+    minMotionFrames: 2,
+    settleFrames: 8,
+    settleMs: 450,
+    minCooldownMs: 3500,
     gridW: 48,
     gridH: 36,
   };
@@ -60,7 +66,9 @@ export class PeelMotionDetector {
   private prevGrid: Float32Array | null = null;
   private prevRoiKey = "";
   private hadMotionSinceTrigger = false;
+  private motionFrames = 0;
   private stillFrames = 0;
+  private settleStartMs: number | null = null;
   private lastTriggerMs = -Infinity;
   private state: MotionState = "idle";
 
@@ -70,7 +78,9 @@ export class PeelMotionDetector {
     this.prevGrid = null;
     this.prevRoiKey = "";
     this.hadMotionSinceTrigger = false;
+    this.motionFrames = 0;
     this.stillFrames = 0;
+    this.settleStartMs = null;
     this.lastTriggerMs = -Infinity;
     this.state = "idle";
   }
@@ -78,7 +88,8 @@ export class PeelMotionDetector {
   public update(
     frame: { width: number; height: number; data: Uint8Array | Uint8ClampedArray },
     roiNorm: [number, number, number, number] | null,
-    nowMs: number
+    nowMs: number,
+    canTrigger = true
   ): MotionStepResult {
     const roi = computeRoiRect(frame.width, frame.height, roiNorm);
     const roiKey = `${frame.width}x${frame.height}:${roi.x},${roi.y},${roi.w},${roi.h}`;
@@ -106,7 +117,9 @@ export class PeelMotionDetector {
       this.prevGrid = currGrid;
       this.prevRoiKey = roiKey;
       this.hadMotionSinceTrigger = false;
+      this.motionFrames = 0;
       this.stillFrames = 0;
+      this.settleStartMs = null;
       this.state = "idle";
       return {
         state: this.state,
@@ -124,20 +137,34 @@ export class PeelMotionDetector {
     const mad = diffSum / gridLen;
     this.prevGrid = currGrid;
 
+    const minMotionFrames = Math.max(1, this.cfg.minMotionFrames ?? 1);
+    const settleMs = Math.max(0, this.cfg.settleMs ?? 0);
     let shouldTrigger = false;
 
     if (mad >= this.cfg.motionStartMad) {
-      this.hadMotionSinceTrigger = true;
+      this.motionFrames++;
       this.stillFrames = 0;
-      this.state = "moving";
+      this.settleStartMs = null;
+      if (this.motionFrames >= minMotionFrames || mad >= this.cfg.motionStartMad * 1.8) {
+        this.hadMotionSinceTrigger = true;
+        this.state = "moving";
+      }
     } else if (mad <= this.cfg.motionStopMad) {
       if (this.hadMotionSinceTrigger) {
+        if (this.settleStartMs === null) {
+          this.settleStartMs = nowMs;
+        }
         this.stillFrames++;
+        const settledElapsedMs = nowMs - this.settleStartMs;
         if (
+          canTrigger &&
           this.stillFrames >= this.cfg.settleFrames &&
+          settledElapsedMs >= settleMs &&
           nowMs - this.lastTriggerMs >= this.cfg.minCooldownMs
         ) {
           this.hadMotionSinceTrigger = false;
+          this.motionFrames = 0;
+          this.settleStartMs = null;
           this.lastTriggerMs = nowMs;
           this.state = "settled";
           shouldTrigger = true;
@@ -145,12 +172,17 @@ export class PeelMotionDetector {
           this.state = "settling";
         }
       } else {
+        this.motionFrames = 0;
+        this.settleStartMs = null;
         this.state = Number.isFinite(this.lastTriggerMs) ? "settled" : "idle";
       }
     } else if (this.hadMotionSinceTrigger) {
       // Jitter inside deadband keeps waiting for clear stillness.
       this.stillFrames = 0;
+      this.settleStartMs = null;
       this.state = "moving";
+    } else {
+      this.motionFrames = 0;
     }
 
     return {
