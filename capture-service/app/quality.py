@@ -15,7 +15,7 @@ class QualityConfig:
     min_brightness: float = 50.0
     max_brightness: float = 240.0
     min_visibility: float = 0.15
-    max_occlusion: float = 0.55
+    max_occlusion: float = 0.42
     min_perspective: float = 0.25
 
 

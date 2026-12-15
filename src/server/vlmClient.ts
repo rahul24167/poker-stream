@@ -105,13 +105,13 @@ export function parseImageBase64Payload(imageBase64: string): {
 
 function buildPokerPrompt(maxCards: number, hint?: string): string {
   const lines = [
-    `Inspect this poker peel-zone crop and identify up to ${maxCards} playing cards if their corner rank and suit are legible.`,
-    '1. In "notes": write a short sentence stating whether you see only face-down backs/empty table, or describe BOTH the left card and right card corners from left to right with each card ink color (black or red), rank, and suit shape.',
-    '2. Set "readableCardFaces" to true ONLY if at least one playing card face corner (rank and suit) is legible; false if only card backs, hands, or empty table are visible.',
-    '3. Populate "cards" from left to right matching every readable card in "notes" (include both cards if 2 fanned cards are visible):',
+    `Inspect this poker peel-zone crop and identify up to ${maxCards} playing cards ONLY if a printed card corner (rank and suit) is clearly legible.`,
+    '1. In "notes": briefly describe what is actually visible (e.g. blank surface, wall, hand/backs only, or each legible card corner from left to right with ink color, rank, and suit).',
+    '2. Set "readableCardFaces" to true ONLY if a playing-card rank character AND suit symbol are unmistakably visible; false otherwise (never guess cards from blurry objects, walls, or card edges).',
+    '3. Populate "cards" from left to right matching only clearly legible cards in "notes":',
     '- If "readableCardFaces" is false, "cards" MUST be [].',
-    "- clubs = black 3-lobed clover; spades = black pointed leaf with stem; diamonds = red 4-point diamond; hearts = red rounded top lobes.",
-    "- Check 10 vs single digits, J vs Q vs K, 6 vs 9, 3 vs 8.",
+    "- clubs = black three-lobed clover; spades = black pointed leaf with stem; diamonds = red diamond polygon; hearts = red heart with rounded top lobes.",
+    "- Distinguish carefully between similar ranks (e.g. ten vs single digit, face cards J/Q/K, curved digits, six vs nine).",
     "- confidence must be between 0.0 and 1.0.",
     "- boxNorm (optional): [x0, y0, x1, y1] normalized 0.0..1.0 around each card corner, or null.",
   ];

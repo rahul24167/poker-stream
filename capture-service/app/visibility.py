@@ -81,7 +81,7 @@ class OpenCvCardVisibilityDetector(VisibilityDetector):
     def __init__(
         self,
         max_proc_dim: int = 560,
-        min_confidence: float = 0.60,
+        min_confidence: float = 0.72,
         templates_root: str | Path | None = None,
     ) -> None:
         self.max_proc_dim = max_proc_dim
@@ -238,7 +238,7 @@ class OpenCvCardVisibilityDetector(VisibilityDetector):
 
             rank_glyph = stroke_mask[ry : ry + rh, rx : rx + rw]
             rank_score = self._match_rank(rank_glyph)
-            if rank_score < 0.48:
+            if rank_score < 0.54:
                 continue
 
             rank_bgr = bgr[ry : ry + rh, rx : rx + rw]
@@ -286,7 +286,7 @@ class OpenCvCardVisibilityDetector(VisibilityDetector):
                 combined_red = 0.5 * (rank_red + suit_red)
                 is_red: bool | None = True if combined_red >= 0.10 else False if combined_red <= 0.04 else None
                 suit_score = self._match_suit(suit_glyph, is_red)
-                if suit_score < 0.52:
+                if suit_score < 0.58:
                     continue
 
                 pair_score = 0.5 * (rank_score + suit_score)

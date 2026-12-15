@@ -115,7 +115,7 @@ class CaptureStateMachine:
                 self._add_candidate(frame, roi_bgr_fn(frame), vis)
 
             elapsed = now_ms - self._first_visible_ms
-            quick_lowered = (not vis.card_visible) and len(self._candidates) >= 1
+            quick_lowered = (not vis.card_visible) and len(self._candidates) >= min(2, self.cfg.min_capture_frames)
             burst_done = elapsed >= self.cfg.capture_burst_ms and len(self._candidates) >= self.cfg.min_capture_frames
             timed_out = elapsed >= self.cfg.capture_burst_ms * 2
 

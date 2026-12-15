@@ -11,27 +11,46 @@ from .models import SeatConfig
 from .server import CaptureServiceManager, create_capture_app
 
 
+def _first_existing(candidates: list[str], fallback: str) -> str:
+    for p in candidates:
+        if Path(p).exists():
+            return p
+    return fallback
+
+
 def default_dual_lenovo_seats() -> list[SeatConfig]:
     """
     Default two-camera seat mapping using stable Linux V4L2 by-path links
     (falling back to /dev/video2 and /dev/video4).
     """
-    cam1 = "/dev/v4l/by-path/pci-0000:05:00.4-usb-0:2:1.0-video-index0"
-    cam2 = "/dev/v4l/by-path/pci-0000:05:00.3-usb-0:2:1.0-video-index0"
+    cam1 = _first_existing(
+        [
+            "/dev/v4l/by-path/pci-0000:05:00.4-usb-0:1:1.0-video-index0",
+            "/dev/v4l/by-path/pci-0000:05:00.4-usb-0:2:1.0-video-index0",
+        ],
+        "/dev/video2",
+    )
+    cam2 = _first_existing(
+        [
+            "/dev/v4l/by-path/pci-0000:05:00.3-usb-0:2:1.0-video-index0",
+            "/dev/v4l/by-path/pci-0000:05:00.3-usb-0:1:1.0-video-index0",
+        ],
+        "/dev/video4",
+    )
     return [
         SeatConfig(
             table_id="table_01",
             seat_id="seat_01",
             camera_id="camera_01",
             player_name="Seat 1 (Hero)",
-            device=cam1 if Path(cam1).exists() else "/dev/video2",
+            device=cam1,
         ),
         SeatConfig(
             table_id="table_01",
             seat_id="seat_02",
             camera_id="camera_02",
             player_name="Seat 2",
-            device=cam2 if Path(cam2).exists() else "/dev/video4",
+            device=cam2,
         ),
     ]
 

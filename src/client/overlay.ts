@@ -160,6 +160,22 @@ function renderOverlay(state: OverlayPublicState): void {
   }
 }
 
+function connectOverlayStream(): void {
+  const es = new EventSource("/api/overlay/stream");
+  es.addEventListener("state", (ev) => {
+    try {
+      const snap = JSON.parse((ev as MessageEvent<string>).data) as OverlayControlSnapshot;
+      renderOverlay(snap.displayed);
+    } catch {
+      // Ignore malformed SSE payload
+    }
+  });
+  es.onerror = () => {
+    es.close();
+    window.setTimeout(connectOverlayStream, 2000);
+  };
+}
+
 async function boot(): Promise<void> {
   if (demoCards) {
     renderOverlay({
@@ -188,18 +204,10 @@ async function boot(): Promise<void> {
       renderOverlay(snap.displayed);
     }
   } catch {
-    // EventSource will retry automatically
+    // connectOverlayStream handles reconnects automatically
   }
 
-  const es = new EventSource("/api/overlay/stream");
-  es.addEventListener("state", (ev) => {
-    try {
-      const snap = JSON.parse((ev as MessageEvent<string>).data) as OverlayControlSnapshot;
-      renderOverlay(snap.displayed);
-    } catch {
-      // Ignore malformed SSE payload
-    }
-  });
+  connectOverlayStream();
 }
 
 void boot();
