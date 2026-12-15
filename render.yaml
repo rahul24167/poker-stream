@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: poker-stream
+    runtime: node
+    plan: free
+    buildCommand: npm ci && npm run build
+    startCommand: node dist/server/server/index.js
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: VLM_PROVIDER
+        value: gemini
+      - key: GEMINI_API_KEY
+        sync: false

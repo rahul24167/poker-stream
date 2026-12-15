@@ -1,165 +1,73 @@
 import { SUIT_UNICODE, createDefaultConfig } from "../cv/config.js";
-import { analyzeFrame } from "../cv/pipeline.js";
 import { CardRecognizer } from "../cv/recognizer.js";
 import { TemplateLibrary } from "../cv/templates.js";
-import type { Box, TemplatePayload } from "../cv/types.js";
-import {
-  CardCornerGate,
-  evaluateCvPredictions,
-  type CardGateStepResult,
-} from "../vlm/cardGate.js";
-import { PeelMotionDetector, computeRoiRect, type MotionStepResult } from "../vlm/motion.js";
+import type { TemplatePayload } from "../cv/types.js";
 import {
   createDefaultOverlayConfig,
   type OverlayConfig,
   type OverlayControlSnapshot,
   type OverlayPosition,
 } from "../vlm/overlayTypes.js";
-import type {
-  VlmCardResult,
-  VlmConfigSummary,
-  VlmIdentifyResponse,
-  VlmProvider,
-} from "../vlm/types.js";
+import type { VlmCardResult, VlmConfigSummary, VlmProvider } from "../vlm/types.js";
+import {
+  BrowserCameraSession,
+  type CameraTileElements,
+  type MotionSensitivity,
+} from "./cameraSession.js";
 
-const STORAGE_KEY = "poker-stream:vlm-settings:v1";
+const STORAGE_KEY = "poker-stream:webapp-settings:v2";
+
+interface CameraPref {
+  enabled: boolean;
+  playerName: string;
+  roiNorm: [number, number, number, number] | null;
+}
 
 interface SavedSettings {
+  tableId: string;
   provider: VlmProvider;
   models: Partial<Record<VlmProvider, string>>;
   baseUrls: Partial<Record<VlmProvider, string>>;
-  roiNorm: [number, number, number, number] | null;
   autoSettle: boolean;
   cardGate: boolean;
   autoSendObs: boolean;
   obsConfig: OverlayConfig;
-  sensitivity: "sensitive" | "balanced" | "strict";
+  sensitivity: MotionSensitivity;
   rememberKey: boolean;
   apiKeys?: Partial<Record<VlmProvider, string>>;
+  cameras: Record<string, CameraPref>;
 }
 
-// DOM elements
-const cameraSelect = document.getElementById("cameraSelect") as HTMLSelectElement;
-const toggleCameraBtn = document.getElementById("toggleCameraBtn") as HTMLButtonElement;
-const imageInput = document.getElementById("imageInput") as HTMLInputElement;
-const identifyNowBtn = document.getElementById("identifyNowBtn") as HTMLButtonElement;
-const freezeBtn = document.getElementById("freezeBtn") as HTMLButtonElement;
-const resetHandBtn = document.getElementById("resetHandBtn") as HTMLButtonElement;
-const drawRoiBtn = document.getElementById("drawRoiBtn") as HTMLButtonElement;
-const clearRoiBtn = document.getElementById("clearRoiBtn") as HTMLButtonElement;
-const autoSettleEl = document.getElementById("autoSettleEl") as HTMLInputElement;
-const cardGateEl = document.getElementById("cardGateEl") as HTMLInputElement;
+interface DiscoveredCamera {
+  deviceId: string;
+  label: string;
+}
 
-const mainCanvas = document.getElementById("mainCanvas") as HTMLCanvasElement;
-const ctx = mainCanvas.getContext("2d", { willReadFrequently: true })!;
-const videoEl = document.getElementById("videoEl") as HTMLVideoElement;
-const emptyHint = document.getElementById("emptyHint") as HTMLDivElement;
-
-const fpsReadout = document.getElementById("fpsReadout") as HTMLSpanElement;
-const motionReadout = document.getElementById("motionReadout") as HTMLSpanElement;
-const aiMsReadout = document.getElementById("aiMsReadout") as HTMLSpanElement;
-const providerReadout = document.getElementById("providerReadout") as HTMLSpanElement;
-
-const handStateBadge = document.getElementById("handStateBadge") as HTMLSpanElement;
-const aiStatusMsg = document.getElementById("aiStatusMsg") as HTMLParagraphElement;
-const confirmedCardsEl = document.getElementById("confirmedCards") as HTMLDivElement;
-
-const obsViewersBadge = document.getElementById("obsViewersBadge") as HTMLSpanElement;
-const obsBroadcastStatus = document.getElementById("obsBroadcastStatus") as HTMLParagraphElement;
-const autoSendObsEl = document.getElementById("autoSendObsEl") as HTMLInputElement;
-const sendObsBtn = document.getElementById("sendObsBtn") as HTMLButtonElement;
-const clearObsBtn = document.getElementById("clearObsBtn") as HTMLButtonElement;
-const copyObsUrlBtn = document.getElementById("copyObsUrlBtn") as HTMLButtonElement;
-const obsPlayerNameEl = document.getElementById("obsPlayerName") as HTMLInputElement;
-const obsDelaySecEl = document.getElementById("obsDelaySec") as HTMLInputElement;
-const obsScaleEl = document.getElementById("obsScale") as HTMLSelectElement;
-const obsPositionEl = document.getElementById("obsPosition") as HTMLSelectElement;
-const obsFourColorEl = document.getElementById("obsFourColor") as HTMLInputElement;
-const obsShowBacksEl = document.getElementById("obsShowBacks") as HTMLInputElement;
-const obsCopyHint = document.getElementById("obsCopyHint") as HTMLDivElement;
-
-const cropDimsLabel = document.getElementById("cropDimsLabel") as HTMLSpanElement;
-const motionMeterBar = document.getElementById("motionMeterBar") as HTMLDivElement;
-const motionMadText = document.getElementById("motionMadText") as HTMLSpanElement;
-const cropPreviewCanvas = document.getElementById("cropPreviewCanvas") as HTMLCanvasElement;
-const cropPreviewCtx = cropPreviewCanvas.getContext("2d")!;
-const cropEmptyHint = document.getElementById("cropEmptyHint") as HTMLDivElement;
-
-const vlmProviderEl = document.getElementById("vlmProvider") as HTMLSelectElement;
-const vlmModelEl = document.getElementById("vlmModel") as HTMLInputElement;
-const vlmBaseUrlEl = document.getElementById("vlmBaseUrl") as HTMLInputElement;
-const vlmApiKeyEl = document.getElementById("vlmApiKey") as HTMLInputElement;
-const motionSensitivityEl = document.getElementById("motionSensitivity") as HTMLSelectElement;
-const rememberKeyEl = document.getElementById("rememberKeyEl") as HTMLInputElement;
-const vlmConfigHint = document.getElementById("vlmConfigHint") as HTMLDivElement;
-
-// Scratch offscreen canvases
-const workCanvas = document.createElement("canvas");
-const workCtx = workCanvas.getContext("2d", { willReadFrequently: true })!;
-const cropCanvas = document.createElement("canvas");
-const cropCtx = cropCanvas.getContext("2d")!;
-const cvCanvas = document.createElement("canvas");
-const cvCtx = cvCanvas.getContext("2d", { willReadFrequently: true })!;
-
-const cvCfg = createDefaultConfig();
-let cvRecognizer: CardRecognizer | null = null;
-const motionDetector = new PeelMotionDetector();
-const cardGate = new CardCornerGate();
-
-let serverConfig: VlmConfigSummary | null = null;
-let settings: SavedSettings = loadSettings();
-let activeStream: MediaStream | null = null;
-let rafId: number | null = null;
-let isFrozen = false;
-let lastFrameRgba: { width: number; height: number; data: Uint8ClampedArray } | null = null;
-let lastFrameTime = performance.now();
-let smoothedFps = 0;
-
-let isDrawingRoiMode = false;
-let dragStart: { x: number; y: number } | null = null;
-let dragCurrent: { x: number; y: number } | null = null;
-
-let handEpoch = 0;
-let isIdentifying = false;
-let activeAbortController: AbortController | null = null;
-let lastCards: VlmCardResult[] = [];
-let lastCardRoi: Box | null = null;
-let bestSettleFrame: { width: number; height: number; data: Uint8ClampedArray } | null = null;
-let bestSettleMad = Infinity;
-let prevMotionFrame: { width: number; height: number; data: Uint8ClampedArray } | null = null;
-let lastMotionEvalMs = -Infinity;
-let lastCvEvalMs = -Infinity;
-let latestOverlaySnap: OverlayControlSnapshot | null = null;
-let obsCountdownTimer: number | null = null;
-let lastMotionStep: MotionStepResult = {
-  state: "idle",
-  mad: 0,
-  stillFrames: 0,
-  settleTarget: motionDetector.cfg.settleFrames,
-  shouldTrigger: false,
-};
-let lastGateStep: CardGateStepResult = {
-  state: "watching",
-  shouldTrigger: false,
-  captureBest: false,
-  resetBest: false,
-  signal: { hasCorner: false, acceptedCount: 0, shapeCount: 0, maxConfidence: 0, score: 0, mad: 0 },
-};
+function makeRoomId(): string {
+  const bytes = new Uint8Array(4);
+  if (window.crypto?.getRandomValues) {
+    window.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 4; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return `tbl_${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+}
 
 function loadSettings(): SavedSettings {
   const defaultObs = createDefaultOverlayConfig();
+  const urlTable = new URLSearchParams(window.location.search).get("table")?.trim();
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<SavedSettings>;
       return {
+        tableId: urlTable || parsed.tableId || makeRoomId(),
         provider:
           parsed.provider === "gemini" || parsed.provider === "ollama" || parsed.provider === "openai"
             ? parsed.provider
             : "gemini",
         models: parsed.models ?? {},
         baseUrls: parsed.baseUrls ?? {},
-        roiNorm: Array.isArray(parsed.roiNorm) && parsed.roiNorm.length === 4 ? parsed.roiNorm : null,
         autoSettle: parsed.autoSettle ?? true,
         cardGate: parsed.cardGate ?? true,
         autoSendObs: parsed.autoSendObs ?? true,
@@ -172,16 +80,17 @@ function loadSettings(): SavedSettings {
             : "balanced",
         rememberKey: Boolean(parsed.rememberKey),
         apiKeys: parsed.rememberKey ? parsed.apiKeys ?? {} : {},
+        cameras: parsed.cameras ?? {},
       };
     }
   } catch {
     // Ignore corrupt localStorage
   }
   return {
+    tableId: urlTable || makeRoomId(),
     provider: "gemini",
     models: {},
     baseUrls: {},
-    roiNorm: null,
     autoSettle: true,
     cardGate: true,
     autoSendObs: true,
@@ -189,8 +98,11 @@ function loadSettings(): SavedSettings {
     sensitivity: "balanced",
     rememberKey: false,
     apiKeys: {},
+    cameras: {},
   };
 }
+
+let settings: SavedSettings = loadSettings();
 
 function saveSettings(): void {
   const toSave: SavedSettings = {
@@ -204,28 +116,68 @@ function saveSettings(): void {
   }
 }
 
-function applyMotionSensitivity(level: "sensitive" | "balanced" | "strict"): void {
-  if (level === "sensitive") {
-    motionDetector.cfg.motionStartMad = 2.8;
-    motionDetector.cfg.motionStopMad = 2.4;
-    motionDetector.cfg.minMotionFrames = 1;
-    motionDetector.cfg.settleFrames = 4;
-    motionDetector.cfg.settleMs = 280;
-    motionDetector.cfg.minCooldownMs = 2000;
-  } else if (level === "strict") {
-    motionDetector.cfg.motionStartMad = 5.0;
-    motionDetector.cfg.motionStopMad = 3.3;
-    motionDetector.cfg.minMotionFrames = 2;
-    motionDetector.cfg.settleFrames = 7;
-    motionDetector.cfg.settleMs = 500;
-    motionDetector.cfg.minCooldownMs = 3500;
-  } else {
-    motionDetector.cfg.motionStartMad = 3.6;
-    motionDetector.cfg.motionStopMad = 2.9;
-    motionDetector.cfg.minMotionFrames = 2;
-    motionDetector.cfg.settleFrames = 5;
-    motionDetector.cfg.settleMs = 350;
-    motionDetector.cfg.minCooldownMs = 2500;
+// DOM refs
+const camerasCountReadout = document.getElementById("camerasCountReadout") as HTMLSpanElement;
+const aiMsReadout = document.getElementById("aiMsReadout") as HTMLSpanElement;
+const providerReadout = document.getElementById("providerReadout") as HTMLSpanElement;
+
+const allowCamerasBtn = document.getElementById("allowCamerasBtn") as HTMLButtonElement;
+const enableAllCamsBtn = document.getElementById("enableAllCamsBtn") as HTMLButtonElement;
+const disableAllCamsBtn = document.getElementById("disableAllCamsBtn") as HTMLButtonElement;
+const imageInput = document.getElementById("imageInput") as HTMLInputElement;
+const resetAllBtn = document.getElementById("resetAllBtn") as HTMLButtonElement;
+const autoSettleEl = document.getElementById("autoSettleEl") as HTMLInputElement;
+const cardGateEl = document.getElementById("cardGateEl") as HTMLInputElement;
+
+const permStatusBadge = document.getElementById("permStatusBadge") as HTMLSpanElement;
+const permStatusHint = document.getElementById("permStatusHint") as HTMLParagraphElement;
+const cameraDevicesList = document.getElementById("cameraDevicesList") as HTMLDivElement;
+const camerasGrid = document.getElementById("camerasGrid") as HTMLDivElement;
+const emptyGridHint = document.getElementById("emptyGridHint") as HTMLDivElement;
+
+const tableIdInput = document.getElementById("tableIdInput") as HTMLInputElement;
+const newTableBtn = document.getElementById("newTableBtn") as HTMLButtonElement;
+const obsViewersBadge = document.getElementById("obsViewersBadge") as HTMLSpanElement;
+const obsBroadcastStatus = document.getElementById("obsBroadcastStatus") as HTMLParagraphElement;
+const autoSendObsEl = document.getElementById("autoSendObsEl") as HTMLInputElement;
+const clearObsBtn = document.getElementById("clearObsBtn") as HTMLButtonElement;
+const copyObsUrlBtn = document.getElementById("copyObsUrlBtn") as HTMLButtonElement;
+const openObsPreviewLink = document.getElementById("openObsPreviewLink") as HTMLAnchorElement;
+const obsDelaySecEl = document.getElementById("obsDelaySec") as HTMLInputElement;
+const obsScaleEl = document.getElementById("obsScale") as HTMLSelectElement;
+const obsPositionEl = document.getElementById("obsPosition") as HTMLSelectElement;
+const obsFourColorEl = document.getElementById("obsFourColor") as HTMLInputElement;
+const obsShowBacksEl = document.getElementById("obsShowBacks") as HTMLInputElement;
+const obsCopyHint = document.getElementById("obsCopyHint") as HTMLDivElement;
+
+const vlmProviderEl = document.getElementById("vlmProvider") as HTMLSelectElement;
+const vlmModelEl = document.getElementById("vlmModel") as HTMLInputElement;
+const vlmBaseUrlEl = document.getElementById("vlmBaseUrl") as HTMLInputElement;
+const vlmApiKeyEl = document.getElementById("vlmApiKey") as HTMLInputElement;
+const motionSensitivityEl = document.getElementById("motionSensitivity") as HTMLSelectElement;
+const rememberKeyEl = document.getElementById("rememberKeyEl") as HTMLInputElement;
+const vlmConfigHint = document.getElementById("vlmConfigHint") as HTMLDivElement;
+
+const cvCfg = createDefaultConfig();
+let cvRecognizer: CardRecognizer | null = null;
+let serverConfig: VlmConfigSummary | null = null;
+let discoveredCameras: DiscoveredCamera[] = [];
+const activeSessions = new Map<string, BrowserCameraSession>();
+let obsEs: EventSource | null = null;
+let latestOverlaySnap: OverlayControlSnapshot | null = null;
+let obsCountdownTimer: number | null = null;
+
+function buildOverlayUrl(): string {
+  const table = settings.tableId.trim() || "default";
+  return `${window.location.origin}/overlay?table=${encodeURIComponent(table)}`;
+}
+
+function updateOverlayLinks(): void {
+  const url = buildOverlayUrl();
+  openObsPreviewLink.href = `/overlay?table=${encodeURIComponent(settings.tableId.trim() || "default")}`;
+  if (!obsCopyHint.textContent?.startsWith("Copied:")) {
+    obsCopyHint.textContent = `OBS Browser Source: ${url}`;
+    obsCopyHint.className = "cal-status";
   }
 }
 
@@ -247,50 +199,22 @@ function syncProviderInputs(): void {
     (provider === "openai" && serverConfig?.hasOpenaiKey);
 
   if (provider === "ollama") {
-    vlmApiKeyEl.placeholder = "Not needed for local Ollama";
-    vlmConfigHint.textContent = "Local Ollama: ensure your multimodal model is pulled.";
+    vlmApiKeyEl.placeholder = "Not needed for server Ollama";
+    vlmConfigHint.textContent = "Using host Ollama endpoint configured on server.";
     vlmConfigHint.className = "cal-status";
   } else if (hasEnvKey) {
-    vlmApiKeyEl.placeholder = "Using server environment API key";
-    vlmConfigHint.textContent = "Server API key detected in environment.";
+    vlmApiKeyEl.placeholder = "Using server API key";
+    vlmConfigHint.textContent = "Server API key detected.";
     vlmConfigHint.className = "cal-status";
   } else if (vlmApiKeyEl.value.trim()) {
     vlmConfigHint.textContent = "Using browser-entered API key.";
     vlmConfigHint.className = "cal-status";
-  } else if (provider === "openai" && /localhost|127\.0\.0\.1/.test(vlmBaseUrlEl.value)) {
-    vlmApiKeyEl.placeholder = "Optional for local OpenAI-compatible server";
-    vlmConfigHint.textContent = "Local OpenAI-compatible endpoint configured.";
-    vlmConfigHint.className = "cal-status";
   } else {
-    vlmApiKeyEl.placeholder = "Paste API key (or set in server env)";
-    vlmConfigHint.textContent = "Enter an API key or set it in server environment.";
+    vlmConfigHint.textContent = "Enter your Gemini or OpenAI API key to recognize cards.";
     vlmConfigHint.className = "cal-status error";
   }
 
   providerReadout.textContent = `Provider: ${provider} (${vlmModelEl.value || "default"})`;
-}
-
-function setBadge(label: string, kind: "idle" | "moving" | "reading" | "confirmed" | "error"): void {
-  handStateBadge.textContent = label;
-  handStateBadge.className = kind === "idle" ? "status-pill" : `status-pill ${kind}`;
-}
-
-function renderIdentifiedCards(cards: VlmCardResult[]): void {
-  sendObsBtn.disabled = cards.length === 0;
-  confirmedCardsEl.innerHTML = "";
-  if (cards.length === 0) {
-    confirmedCardsEl.innerHTML = `<div class="empty-cards">Waiting for card peel...</div>`;
-    return;
-  }
-
-  for (const c of cards) {
-    const isRed = c.suit === "hearts" || c.suit === "diamonds";
-    const pill = document.createElement("div");
-    pill.className = `playing-card-pill${isRed ? " red" : ""}`;
-    const sym = SUIT_UNICODE[c.suit];
-    pill.innerHTML = `<div class="face">${c.rank}${sym}</div><div class="meta">${Math.round(c.confidence * 100)}% AI</div>`;
-    confirmedCardsEl.appendChild(pill);
-  }
 }
 
 function renderObsStatus(snap: OverlayControlSnapshot): void {
@@ -339,34 +263,28 @@ function renderObsStatus(snap: OverlayControlSnapshot): void {
   obsBroadcastStatus.textContent = `On Air: ${onAirText} · ${delayPart}${queuePart}`;
 }
 
-async function publishOverlayCards(cards: VlmCardResult[], immediate = false): Promise<void> {
-  try {
-    const res = await fetch("/api/overlay/publish", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ cards, immediate }),
-    });
-    if (res.ok) {
-      renderObsStatus((await res.json()) as OverlayControlSnapshot);
-    }
-  } catch {
-    // Ignore transient network errors
+function reconnectOverlayStream(): void {
+  if (obsEs) {
+    obsEs.close();
+    obsEs = null;
   }
-}
-
-async function resetOverlayHand(immediate = false): Promise<void> {
-  try {
-    const res = await fetch("/api/overlay/reset", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ immediate }),
-    });
-    if (res.ok) {
-      renderObsStatus((await res.json()) as OverlayControlSnapshot);
+  const q = new URLSearchParams({ role: "control", table: settings.tableId }).toString();
+  const es = new EventSource(`/api/overlay/stream?${q}`);
+  es.addEventListener("state", (ev) => {
+    try {
+      renderObsStatus(JSON.parse((ev as MessageEvent<string>).data) as OverlayControlSnapshot);
+    } catch {
+      // Ignore malformed SSE payload
     }
-  } catch {
-    // Ignore transient network errors
-  }
+  });
+  es.onerror = () => {
+    if (obsEs === es) {
+      es.close();
+      obsEs = null;
+      window.setTimeout(reconnectOverlayStream, 2000);
+    }
+  };
+  obsEs = es;
 }
 
 async function syncOverlayConfigToServer(): Promise<void> {
@@ -374,7 +292,7 @@ async function syncOverlayConfigToServer(): Promise<void> {
     const res = await fetch("/api/overlay/config", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(settings.obsConfig),
+      body: JSON.stringify({ ...settings.obsConfig, tableId: settings.tableId }),
     });
     if (res.ok) {
       renderObsStatus((await res.json()) as OverlayControlSnapshot);
@@ -384,596 +302,344 @@ async function syncOverlayConfigToServer(): Promise<void> {
   }
 }
 
-function usingCardGate(): boolean {
-  return settings.autoSettle && settings.cardGate && cvRecognizer !== null;
-}
-
-function updateMotionUi(step: MotionStepResult): void {
-  const pct = Math.min(100, Math.round((step.mad / 18) * 100));
-  motionMeterBar.style.width = `${pct}%`;
-  motionMeterBar.style.backgroundColor =
-    usingCardGate() && lastGateStep.state === "bursting"
-      ? "var(--amber)"
-      : step.state === "moving"
-        ? "var(--amber)"
-        : step.state === "settling"
-          ? "var(--blue)"
-          : "var(--accent)";
-  motionMadText.textContent = `MAD ${step.mad.toFixed(1)}`;
-
-  if (usingCardGate()) {
-    const corners = lastGateStep.signal.acceptedCount + lastGateStep.signal.shapeCount;
-    if (lastGateStep.state === "bursting") {
-      motionReadout.textContent = `Gate: Corner Seen (${corners})`;
-      if (!isIdentifying) setBadge("Card Lift Seen...", "moving");
-    } else if (lastGateStep.state === "cooldown") {
-      motionReadout.textContent = `Gate: Cooldown`;
-    } else {
-      motionReadout.textContent = `Gate: Watching`;
-    }
-    return;
-  }
-
-  if (step.state === "moving") {
-    motionReadout.textContent = `Motion: Moving`;
-    if (!isIdentifying) setBadge("Peeling...", "moving");
-  } else if (step.state === "settling") {
-    motionReadout.textContent = `Motion: Settling ${step.stillFrames}/${step.settleTarget}`;
-    if (!isIdentifying) setBadge(`Settling ${step.stillFrames}/${step.settleTarget}`, "moving");
-  } else if (step.state === "settled") {
-    motionReadout.textContent = `Motion: Settled`;
-  } else {
-    motionReadout.textContent = `Motion: Idle`;
-  }
-}
-
-function renderStageCanvas(): void {
-  if (!lastFrameRgba) return;
-  const { width, height, data } = lastFrameRgba;
-  if (mainCanvas.width !== width || mainCanvas.height !== height) {
-    mainCanvas.width = width;
-    mainCanvas.height = height;
-  }
-
-  const imgData = ctx.createImageData(width, height);
-  imgData.data.set(data);
-  ctx.putImageData(imgData, 0, 0);
-
-  // Draw Peel Zone overlay
-  if (settings.roiNorm !== null) {
-    const [rx0, ry0, rx1, ry1] = settings.roiNorm;
-    const x = rx0 * width;
-    const y = ry0 * height;
-    const w = (rx1 - rx0) * width;
-    const h = (ry1 - ry0) * height;
-    ctx.save();
-    ctx.strokeStyle = "rgba(56, 189, 248, 0.9)";
-    ctx.setLineDash([6, 4]);
-    ctx.lineWidth = 2;
-    ctx.strokeRect(x, y, w, h);
-    ctx.fillStyle = "rgba(56, 189, 248, 0.9)";
-    ctx.font = "bold 12px system-ui, sans-serif";
-    ctx.fillText("PEEL ZONE", x + 6, Math.max(16, y - 6));
-    ctx.restore();
-  }
-
-  // Draw in-progress ROI drag box
-  if (dragStart && dragCurrent) {
-    const x = Math.min(dragStart.x, dragCurrent.x);
-    const y = Math.min(dragStart.y, dragCurrent.y);
-    const w = Math.abs(dragCurrent.x - dragStart.x);
-    const h = Math.abs(dragCurrent.y - dragStart.y);
-    ctx.save();
-    ctx.strokeStyle = "#f59e0b";
-    ctx.setLineDash([5, 3]);
-    ctx.lineWidth = 2;
-    ctx.strokeRect(x, y, w, h);
-    ctx.restore();
-  }
-
-  // Draw AI card boxes if provided and not mid-request
-  const roi = lastCardRoi ?? computeRoiRect(width, height, settings.roiNorm);
-  if (!isIdentifying) {
-    for (const card of lastCards) {
-      if (!card.boxNorm) continue;
-      const [bx0, by0, bx1, by1] = card.boxNorm;
-      const x = roi.x + bx0 * roi.w;
-      const y = roi.y + by0 * roi.h;
-      const w = (bx1 - bx0) * roi.w;
-      const h = (by1 - by0) * roi.h;
-      const sym = SUIT_UNICODE[card.suit];
-      const label = `${card.rank}${sym} ${Math.round(card.confidence * 100)}%`;
-
-      ctx.save();
-      ctx.strokeStyle = "#22c55e";
-      ctx.lineWidth = 3;
-      ctx.strokeRect(x, y, w, h);
-
-      ctx.font = "bold 15px system-ui, sans-serif";
-      const textW = ctx.measureText(label).width + 12;
-      const ty = Math.max(22, y - 4);
-      ctx.fillStyle = "rgba(0, 0, 0, 0.8)";
-      ctx.fillRect(x, ty - 18, textW, 22);
-      ctx.fillStyle = "#4ade80";
-      ctx.fillText(label, x + 6, ty - 2);
-      ctx.restore();
-    }
-  }
-
-  // Top-left live HUD pill
-  const gateActive = usingCardGate();
-  const hudText = isIdentifying
-    ? "AI: Reading cards..."
-    : gateActive && lastGateStep.state === "bursting"
-      ? "CARD LIFT SEEN · CAPTURING PEAK..."
-      : lastCards.length > 0
-        ? `AI: ${lastCards.map((c) => `${c.rank}${SUIT_UNICODE[c.suit]}`).join("  ")}`
-        : gateActive
-          ? settings.roiNorm
-            ? "WATCHING PEEL ZONE FOR CARD LIFT"
-            : "WATCHING FOR CARD LIFT (TIP: SET PEEL ZONE)"
-          : lastMotionStep.state === "moving"
-            ? "PEEL MOTION DETECTED"
-            : lastMotionStep.state === "settling"
-              ? `SETTLING (${lastMotionStep.stillFrames}/${lastMotionStep.settleTarget})...`
-              : "AI READY (SET PEEL ZONE OR CLICK IDENTIFY)";
-
-  ctx.save();
-  ctx.font = "bold 13px system-ui, sans-serif";
-  const hudW = ctx.measureText(hudText).width + 18;
-  ctx.fillStyle = "rgba(12, 16, 23, 0.82)";
-  ctx.fillRect(12, 12, hudW, 26);
-  ctx.fillStyle = isIdentifying
-    ? "#60a5fa"
-    : gateActive && lastGateStep.state === "bursting"
-      ? "#fbbf24"
-      : lastCards.length > 0
-        ? "#4ade80"
-        : !gateActive && (lastMotionStep.state === "moving" || lastMotionStep.state === "settling")
-          ? "#fbbf24"
-          : "#cbd5e1";
-  ctx.fillText(hudText, 21, 30);
-  ctx.restore();
-}
-
-function captureCropBase64(frameOverride?: {
-  width: number;
-  height: number;
-  data: Uint8ClampedArray;
-}): { base64: string; roi: Box } | null {
-  const srcFrame = frameOverride ?? lastFrameRgba;
-  if (!srcFrame) return null;
-  const { width, height, data } = srcFrame;
-  const roi = computeRoiRect(width, height, settings.roiNorm);
-
-  // Put full frame on workCanvas (if static image) then crop cleanly to roi
-  if (workCanvas.width !== width || workCanvas.height !== height) {
-    workCanvas.width = width;
-    workCanvas.height = height;
-  }
-  const imgData = workCtx.createImageData(width, height);
-  imgData.data.set(data);
-  workCtx.putImageData(imgData, 0, 0);
-
-  // Keep local Ollama crops compact for fast CPU/iGPU patch encoding while keeping cloud crops high-res
-  const maxDim = settings.provider === "ollama" ? 640 : 1280;
-  const scale = Math.min(1, maxDim / Math.max(roi.w, roi.h));
-  const outW = Math.max(1, Math.round(roi.w * scale));
-  const outH = Math.max(1, Math.round(roi.h * scale));
-
-  cropCanvas.width = outW;
-  cropCanvas.height = outH;
-  cropCtx.drawImage(workCanvas, roi.x, roi.y, roi.w, roi.h, 0, 0, outW, outH);
-
-  // Update side-panel preview of exact image sent to AI
-  cropPreviewCanvas.width = outW;
-  cropPreviewCanvas.height = outH;
-  cropPreviewCtx.drawImage(cropCanvas, 0, 0);
-  cropEmptyHint.classList.add("hidden");
-  cropDimsLabel.textContent = `${outW}×${outH}px`;
-
-  const dataUrl = cropCanvas.toDataURL("image/jpeg", 0.92);
-  return { base64: dataUrl, roi };
-}
-
-async function identifyCurrentFrame(
-  triggerReason: string,
-  frameOverride?: { width: number; height: number; data: Uint8ClampedArray }
-): Promise<void> {
-  if (isIdentifying || (!frameOverride && !lastFrameRgba)) return;
-  const captured = captureCropBase64(frameOverride);
-  if (!captured) return;
-
-  const epochAtStart = handEpoch;
-  const prevConfirmedCards = lastCards;
-  const controller = new AbortController();
-  activeAbortController = controller;
-  isIdentifying = true;
-  identifyNowBtn.disabled = true;
-  if (triggerReason !== "peel settled" || prevConfirmedCards.length === 0) {
-    lastCards = [];
-    lastCardRoi = null;
-    renderIdentifiedCards([]);
-  }
-  setBadge("AI Reading...", "reading");
-  aiStatusMsg.textContent = `Sending crop (${triggerReason}) to ${settings.provider}...`;
-  renderStageCanvas();
-
+async function syncActiveSeatsToOverlay(): Promise<void> {
+  const ordered = Array.from(activeSessions.values()).map((sess) => ({
+    seat_id: sess.seatId,
+    camera_id: sess.cameraId,
+    player_name: sess.playerName,
+    camera_connected: sess.connected,
+  }));
   try {
-    const res = await fetch("/api/vlm/identify", {
+    const res = await fetch("/api/overlay/seats", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      signal: controller.signal,
-      body: JSON.stringify({
-        imageBase64: captured.base64,
-        provider: settings.provider,
-        model: vlmModelEl.value.trim() || undefined,
-        baseUrl: vlmBaseUrlEl.value.trim() || undefined,
-        apiKey: vlmApiKeyEl.value.trim() || undefined,
-        maxCards: 2,
-      }),
+      body: JSON.stringify({ tableId: settings.tableId, seats: ordered }),
     });
-
-    const json = (await res.json()) as VlmIdentifyResponse | { error?: string };
-    if (epochAtStart !== handEpoch) return;
-
-    if (!res.ok || !("ok" in json)) {
-      const errMsg = "error" in json && json.error ? json.error : `HTTP ${res.status}`;
-      throw new Error(errMsg);
+    if (res.ok) {
+      renderObsStatus((await res.json()) as OverlayControlSnapshot);
     }
-
-    aiMsReadout.textContent = `AI: ${json.durationMs.toFixed(0)} ms`;
-
-    if (json.cards.length > 0) {
-      lastCards = json.cards;
-      lastCardRoi = captured.roi;
-      renderIdentifiedCards(json.cards);
-      if (settings.autoSendObs) {
-        void publishOverlayCards(json.cards);
-      }
-      setBadge(`${json.cards.length} Card${json.cards.length > 1 ? "s" : ""}`, "confirmed");
-      aiStatusMsg.textContent = json.notes
-        ? `${json.provider}/${json.model} · ${json.notes}`
-        : `Confirmed via ${json.provider}/${json.model} (${triggerReason}).`;
-    } else if (triggerReason === "peel settled" && prevConfirmedCards.length > 0) {
-      // Player laid cards back down face-down after peeking: preserve confirmed hand and OBS overlay.
-      lastCards = prevConfirmedCards;
-      lastCardRoi = null;
-      renderIdentifiedCards(prevConfirmedCards);
-      setBadge(`${prevConfirmedCards.length} Card${prevConfirmedCards.length > 1 ? "s" : ""}`, "confirmed");
-      aiStatusMsg.textContent = "Card backs/table after peel · Keeping confirmed hand (click Reset Hand for next).";
-    } else {
-      lastCards = [];
-      lastCardRoi = null;
-      renderIdentifiedCards([]);
-      if (settings.autoSendObs) {
-        void resetOverlayHand(false);
-      }
-      setBadge("No Cards", "idle");
-      aiStatusMsg.textContent = json.notes
-        ? `No cards detected · ${json.notes}`
-        : "No readable cards detected in Peel Zone.";
-    }
-    renderStageCanvas();
-  } catch (err) {
-    if (epochAtStart !== handEpoch || (err instanceof DOMException && err.name === "AbortError")) {
-      return;
-    }
-    const msg = err instanceof Error ? err.message : String(err);
-    setBadge("AI Error", "error");
-    aiStatusMsg.textContent = `Error: ${msg}`;
-    vlmConfigHint.textContent = msg;
-    vlmConfigHint.className = "cal-status error";
-  } finally {
-    if (activeAbortController === controller) {
-      activeAbortController = null;
-      isIdentifying = false;
-      identifyNowBtn.disabled = !lastFrameRgba;
-    }
+  } catch {
+    // Ignore transient network errors
   }
 }
 
-function isDuplicateVideoFrame(
-  prev: { width: number; height: number; data: Uint8ClampedArray } | null,
-  curr: { width: number; height: number; data: Uint8ClampedArray }
-): boolean {
-  if (!prev || prev.width !== curr.width || prev.height !== curr.height) return false;
-  const len = curr.data.length;
-  const step = Math.max(4, Math.floor(len / 256) & ~3);
-  for (let i = 0; i < len; i += step) {
-    if (
-      prev.data[i] !== curr.data[i] ||
-      prev.data[i + 1] !== curr.data[i + 1] ||
-      prev.data[i + 2] !== curr.data[i + 2]
-    ) {
-      return false;
-    }
-  }
-  return true;
+function buildCameraTileElements(cam: DiscoveredCamera, seatName: string): CameraTileElements {
+  const root = document.createElement("div");
+  root.className = "cam-tile";
+  root.innerHTML = `
+    <div class="cam-tile-head">
+      <div class="cam-tile-title">
+        <strong class="seat-label"></strong>
+        <span class="cam-hw-label"></span>
+      </div>
+      <span class="status-pill">Starting</span>
+    </div>
+    <div class="cam-canvas-wrap">
+      <canvas class="cam-canvas" width="640" height="360"></canvas>
+    </div>
+    <div class="cam-tile-actions">
+      <div class="hint-inline">
+        <span class="fps-text">-- FPS</span> · <span class="mad-text">MAD 0.0</span>
+      </div>
+      <div class="btn-row">
+        <button class="btn secondary small roi-btn">Set Zone</button>
+        <button class="btn secondary small clear-roi-btn">Full Frame</button>
+        <button class="btn secondary small freeze-btn" disabled>Freeze</button>
+        <button class="btn primary small identify-btn" disabled>Capture AI</button>
+        <button class="btn secondary small reset-btn">Reset</button>
+      </div>
+    </div>
+    <div class="cam-tile-footer">
+      <canvas class="cam-crop-thumb" width="116" height="76"></canvas>
+      <div class="cam-tile-meta">
+        <div class="card-slots"></div>
+        <p class="hint notes-text">Initializing camera...</p>
+      </div>
+    </div>
+  `;
+
+  (root.querySelector(".seat-label") as HTMLElement).textContent = seatName;
+  (root.querySelector(".cam-hw-label") as HTMLElement).textContent = cam.label;
+
+  return {
+    root,
+    canvas: root.querySelector(".cam-canvas") as HTMLCanvasElement,
+    cropCanvas: root.querySelector(".cam-crop-thumb") as HTMLCanvasElement,
+    statusBadge: root.querySelector(".status-pill") as HTMLSpanElement,
+    fpsText: root.querySelector(".fps-text") as HTMLSpanElement,
+    madText: root.querySelector(".mad-text") as HTMLSpanElement,
+    cardsRow: root.querySelector(".card-slots") as HTMLDivElement,
+    notesText: root.querySelector(".notes-text") as HTMLParagraphElement,
+    roiBtn: root.querySelector(".roi-btn") as HTMLButtonElement,
+    clearRoiBtn: root.querySelector(".clear-roi-btn") as HTMLButtonElement,
+    identifyBtn: root.querySelector(".identify-btn") as HTMLButtonElement,
+    resetBtn: root.querySelector(".reset-btn") as HTMLButtonElement,
+    freezeBtn: root.querySelector(".freeze-btn") as HTMLButtonElement,
+  };
 }
 
-function evaluateCardGateOnFrame(
-  frame: { width: number; height: number; data: Uint8ClampedArray },
-  mad: number,
-  nowMs: number
-): CardGateStepResult {
-  if (!cvRecognizer) {
-    return lastGateStep;
+function getCameraPref(deviceId: string, index: number): CameraPref {
+  if (!settings.cameras[deviceId]) {
+    settings.cameras[deviceId] = {
+      enabled: false,
+      playerName: `Seat ${index + 1}`,
+      roiNorm: [0.15, 0.35, 0.85, 0.98],
+    };
   }
-  const roi = computeRoiRect(frame.width, frame.height, settings.roiNorm);
-  const scale = Math.min(1, 560 / Math.max(roi.w, roi.h));
-  const outW = Math.max(32, Math.round(roi.w * scale));
-  const outH = Math.max(32, Math.round(roi.h * scale));
-
-  if (cvCanvas.width !== outW || cvCanvas.height !== outH) {
-    cvCanvas.width = outW;
-    cvCanvas.height = outH;
-  }
-  cvCtx.drawImage(workCanvas, roi.x, roi.y, roi.w, roi.h, 0, 0, outW, outH);
-  const imgData = cvCtx.getImageData(0, 0, outW, outH);
-  const res = analyzeFrame({ width: outW, height: outH, data: imgData.data }, cvCfg, cvRecognizer);
-  const signal = evaluateCvPredictions(res.predictions, mad, outW, outH);
-  return cardGate.update(signal, nowMs, !isIdentifying);
+  return settings.cameras[deviceId];
 }
 
-function liveLoop(): void {
-  if (activeStream && !isFrozen && videoEl.readyState >= 2) {
-    const vw = videoEl.videoWidth;
-    const vh = videoEl.videoHeight;
-    if (vw > 0 && vh > 0) {
-      if (workCanvas.width !== vw || workCanvas.height !== vh) {
-        workCanvas.width = vw;
-        workCanvas.height = vh;
-      }
-      workCtx.drawImage(videoEl, 0, 0, vw, vh);
-      const frame = workCtx.getImageData(0, 0, vw, vh);
-      lastFrameRgba = { width: vw, height: vh, data: frame.data };
-      identifyNowBtn.disabled = isIdentifying;
-
-      const now = performance.now();
-      const dt = now - lastFrameTime;
-      lastFrameTime = now;
-      if (dt > 0) {
-        const inst = 1000 / dt;
-        smoothedFps = smoothedFps > 0 ? smoothedFps * 0.85 + inst * 0.15 : inst;
-        fpsReadout.textContent = `FPS: ${smoothedFps.toFixed(1)}`;
-      }
-
-      // Skip 60Hz rAF duplicates of the same buffered webcam frame so MAD=0 doesn't wipe motionFrames.
-      const isDup = isDuplicateVideoFrame(prevMotionFrame, lastFrameRgba);
-      const gateMode = usingCardGate();
-      if (!isDup || now - lastMotionEvalMs >= 120) {
-        lastMotionEvalMs = now;
-        if (!isDup) {
-          prevMotionFrame = {
-            width: lastFrameRgba.width,
-            height: lastFrameRgba.height,
-            data: new Uint8ClampedArray(lastFrameRgba.data),
-          };
-        }
-
-        lastMotionStep = motionDetector.update(
-          lastFrameRgba,
-          settings.roiNorm,
-          now,
-          !isIdentifying && !gateMode
-        );
-        if (!gateMode) {
-          if (lastMotionStep.state === "moving" || lastMotionStep.state === "idle") {
-            bestSettleFrame = null;
-            bestSettleMad = Infinity;
-          } else if (
-            (lastMotionStep.state === "settling" || lastMotionStep.shouldTrigger) &&
-            lastMotionStep.mad <= bestSettleMad
-          ) {
-            bestSettleMad = lastMotionStep.mad;
-            bestSettleFrame = {
-              width: lastFrameRgba.width,
-              height: lastFrameRgba.height,
-              data: new Uint8ClampedArray(lastFrameRgba.data),
-            };
-          }
-        }
-
-        updateMotionUi(lastMotionStep);
-      }
-
-      if (gateMode && now - lastCvEvalMs >= 140) {
-        lastCvEvalMs = now;
-        lastGateStep = evaluateCardGateOnFrame(lastFrameRgba, lastMotionStep.mad, now);
-        if (lastGateStep.resetBest) {
-          bestSettleFrame = null;
-          bestSettleMad = Infinity;
-        } else if (lastGateStep.captureBest) {
-          bestSettleFrame = {
-            width: lastFrameRgba.width,
-            height: lastFrameRgba.height,
-            data: new Uint8ClampedArray(lastFrameRgba.data),
-          };
-        }
-        updateMotionUi(lastMotionStep);
-      }
-
-      renderStageCanvas();
-
-      if (gateMode && lastGateStep.shouldTrigger && !isIdentifying) {
-        const peak = bestSettleFrame ?? lastFrameRgba;
-        lastGateStep = { ...lastGateStep, shouldTrigger: false };
-        bestSettleFrame = null;
-        bestSettleMad = Infinity;
-        void identifyCurrentFrame("peel settled", peak);
-      } else if (!gateMode && settings.autoSettle && lastMotionStep.shouldTrigger && !isIdentifying) {
-        const sharpest = bestSettleFrame ?? lastFrameRgba;
-        lastMotionStep = { ...lastMotionStep, shouldTrigger: false };
-        bestSettleFrame = null;
-        bestSettleMad = Infinity;
-        void identifyCurrentFrame("peel settled", sharpest);
-      }
-    }
-  }
-  rafId = requestAnimationFrame(liveLoop);
+function updateTopCameraCount(): void {
+  camerasCountReadout.textContent = `${activeSessions.size} / ${discoveredCameras.length} Cameras Active`;
+  emptyGridHint.hidden = activeSessions.size > 0;
 }
 
-async function populateCameras(): Promise<void> {
-  if (!navigator.mediaDevices?.enumerateDevices) return;
-  const devices = await navigator.mediaDevices.enumerateDevices();
-  const videos = devices.filter((d) => d.kind === "videoinput");
-  const activeDeviceId = activeStream?.getVideoTracks()[0]?.getSettings().deviceId ?? "";
-  const prev = activeDeviceId || cameraSelect.value;
-
-  const labelCounts = new Map<string, number>();
-  for (const dev of videos) {
-    if (dev.label) {
-      labelCounts.set(dev.label, (labelCounts.get(dev.label) ?? 0) + 1);
-    }
-  }
-  const seenLabels = new Map<string, number>();
-
-  cameraSelect.innerHTML = "";
-  if (videos.length === 1 && !videos[0].label && !videos[0].deviceId) {
-    const opt = document.createElement("option");
-    opt.value = "";
-    opt.textContent = "Click Start Camera to Allow & List Cameras";
-    cameraSelect.appendChild(opt);
+function renderDeviceChooser(): void {
+  cameraDevicesList.innerHTML = "";
+  if (discoveredCameras.length === 0) {
+    cameraDevicesList.innerHTML = `<div class="empty-cards">No cameras discovered yet. Click <strong>Allow / Refresh Cameras</strong> and grant access.</div>`;
+    updateTopCameraCount();
     return;
   }
 
-  videos.forEach((dev, idx) => {
-    const opt = document.createElement("option");
-    opt.value = dev.deviceId;
-    if (!dev.label) {
-      opt.textContent = `Camera #${idx + 1}`;
-    } else if ((labelCounts.get(dev.label) ?? 0) > 1) {
-      const n = (seenLabels.get(dev.label) ?? 0) + 1;
-      seenLabels.set(dev.label, n);
-      opt.textContent = `${dev.label} (#${n})`;
+  discoveredCameras.forEach((cam, idx) => {
+    const pref = getCameraPref(cam.deviceId, idx);
+    const session = activeSessions.get(cam.deviceId);
+    const row = document.createElement("div");
+    row.className = "device-row";
+
+    const toggleLabel = document.createElement("label");
+    toggleLabel.className = "device-toggle";
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = pref.enabled;
+    checkbox.addEventListener("change", () => {
+      pref.enabled = checkbox.checked;
+      saveSettings();
+      void reconcileCameraSessions();
+    });
+    const toggleText = document.createElement("span");
+    toggleText.textContent = pref.enabled ? "Using" : "Off";
+    toggleLabel.appendChild(checkbox);
+    toggleLabel.appendChild(toggleText);
+
+    const nameEl = document.createElement("div");
+    nameEl.className = "device-name";
+    nameEl.textContent = cam.label;
+    nameEl.title = cam.label;
+
+    const seatInput = document.createElement("input");
+    seatInput.type = "text";
+    seatInput.value = pref.playerName;
+    seatInput.placeholder = `Seat ${idx + 1}`;
+    seatInput.addEventListener("change", () => {
+      pref.playerName = seatInput.value.trim() || `Seat ${idx + 1}`;
+      saveSettings();
+      if (session) {
+        session.setPlayerName(pref.playerName);
+      }
+      void syncActiveSeatsToOverlay();
+    });
+
+    const badge = document.createElement("span");
+    if (!pref.enabled) {
+      badge.className = "status-pill";
+      badge.textContent = "Not Used";
+    } else if (session?.lastError) {
+      badge.className = "status-pill error";
+      badge.textContent = "Busy / Error";
+    } else if (session?.connected) {
+      badge.className = "status-pill confirmed";
+      badge.textContent = "Active";
     } else {
-      opt.textContent = dev.label;
+      badge.className = "status-pill reading";
+      badge.textContent = "Starting";
     }
-    cameraSelect.appendChild(opt);
+
+    row.appendChild(toggleLabel);
+    row.appendChild(nameEl);
+    row.appendChild(seatInput);
+    row.appendChild(badge);
+    cameraDevicesList.appendChild(row);
   });
-  if (prev && videos.some((v) => v.deviceId === prev)) {
-    cameraSelect.value = prev;
-  }
+
+  updateTopCameraCount();
 }
 
-async function startCamera(): Promise<void> {
-  stopCamera();
-  const deviceId = cameraSelect.value;
-  const constraints: MediaStreamConstraints = {
-    video: deviceId
-      ? { deviceId: { exact: deviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }
-      : { width: { ideal: 1280 }, height: { ideal: 720 } },
-    audio: false,
-  };
+async function reconcileCameraSessions(): Promise<void> {
+  const validIds = new Set(discoveredCameras.map((c) => c.deviceId));
 
-  activeStream = await navigator.mediaDevices.getUserMedia(constraints);
-  videoEl.srcObject = activeStream;
-  await videoEl.play();
-  await populateCameras();
+  // Stop removed or disabled sessions first so hardware devices are freed cleanly
+  for (const [devId, session] of Array.from(activeSessions.entries())) {
+    const pref = settings.cameras[devId];
+    if (!validIds.has(devId) || !pref?.enabled) {
+      session.stop();
+      camerasGrid.querySelector(`[data-device-id="${CSS.escape(devId)}"]`)?.remove();
+      activeSessions.delete(devId);
+    }
+  }
 
-  isFrozen = false;
-  freezeBtn.disabled = false;
-  freezeBtn.textContent = "Freeze Frame";
-  toggleCameraBtn.textContent = "Stop Camera";
-  emptyHint.classList.add("hidden");
-  bestSettleFrame = null;
-  bestSettleMad = Infinity;
-  prevMotionFrame = null;
-  lastMotionEvalMs = -Infinity;
-  lastCvEvalMs = -Infinity;
-  motionDetector.reset();
-  cardGate.reset();
-  if (rafId === null) rafId = requestAnimationFrame(liveLoop);
+  // Start newly enabled cameras in order
+  let seatCounter = 0;
+  for (let idx = 0; idx < discoveredCameras.length; idx++) {
+    const cam = discoveredCameras[idx];
+    const pref = getCameraPref(cam.deviceId, idx);
+    if (!pref.enabled) continue;
+    seatCounter++;
+
+    if (activeSessions.has(cam.deviceId)) continue;
+
+    const seatId = `seat_${String(seatCounter).padStart(2, "0")}`;
+    const cameraId = `camera_${String(seatCounter).padStart(2, "0")}`;
+    const tileUi = buildCameraTileElements(cam, pref.playerName);
+    tileUi.root.dataset.deviceId = cam.deviceId;
+    camerasGrid.appendChild(tileUi.root);
+
+    const session = new BrowserCameraSession(
+      {
+        deviceId: cam.deviceId,
+        deviceLabel: cam.label,
+        seatId,
+        cameraId,
+        playerName: pref.playerName,
+        roiNorm: pref.roiNorm,
+        sensitivity: settings.sensitivity,
+      },
+      tileUi,
+      {
+        getConfig: () => ({
+          tableId: settings.tableId,
+          provider: settings.provider,
+          model: vlmModelEl.value.trim() || undefined,
+          baseUrl: vlmBaseUrlEl.value.trim() || undefined,
+          apiKey: vlmApiKeyEl.value.trim() || undefined,
+          autoSendObs: settings.autoSendObs,
+          autoSettle: settings.autoSettle,
+          cardGate: settings.cardGate,
+        }),
+        getRecognizer: () => cvRecognizer,
+        onRoiChange: (devId, roiNorm) => {
+          if (settings.cameras[devId]) {
+            settings.cameras[devId].roiNorm = roiNorm;
+            saveSettings();
+          }
+        },
+        onResult: (_seatId, _cards, durationMs) => {
+          if (typeof durationMs === "number") {
+            aiMsReadout.textContent = `AI: ${durationMs.toFixed(0)} ms`;
+          }
+        },
+        onError: (_seatId, message) => {
+          vlmConfigHint.textContent = message;
+          vlmConfigHint.className = "cal-status error";
+        },
+      }
+    );
+
+    activeSessions.set(cam.deviceId, session);
+    renderDeviceChooser();
+    try {
+      await session.start();
+    } catch {
+      // Tile already displays detailed camera error message
+    }
+    renderDeviceChooser();
+  }
+
+  renderDeviceChooser();
+  await syncActiveSeatsToOverlay();
 }
 
-function stopCamera(): void {
-  if (rafId !== null) {
-    cancelAnimationFrame(rafId);
-    rafId = null;
+async function requestCameraPermissionsAndList(): Promise<void> {
+  if (!navigator.mediaDevices?.getUserMedia || !navigator.mediaDevices?.enumerateDevices) {
+    permStatusBadge.className = "status-pill error";
+    permStatusBadge.textContent = "HTTPS Required";
+    permStatusHint.textContent = window.isSecureContext
+      ? "This browser does not support webcam access."
+      : "Browsers require HTTPS to access cameras on internet domains.";
+    return;
   }
-  if (activeStream) {
-    activeStream.getTracks().forEach((t) => t.stop());
-    activeStream = null;
-  }
-  videoEl.srcObject = null;
-  bestSettleFrame = null;
-  bestSettleMad = Infinity;
-  prevMotionFrame = null;
-  lastMotionEvalMs = -Infinity;
-  lastCvEvalMs = -Infinity;
-  cardGate.reset();
-  toggleCameraBtn.textContent = "Start Camera";
-  freezeBtn.disabled = true;
-}
 
-function resetHandState(syncObs = true): void {
-  handEpoch++;
-  if (activeAbortController) {
-    activeAbortController.abort();
-    activeAbortController = null;
-  }
-  isIdentifying = false;
-  identifyNowBtn.disabled = !lastFrameRgba;
-  lastCards = [];
-  lastCardRoi = null;
-  bestSettleFrame = null;
-  bestSettleMad = Infinity;
-  prevMotionFrame = null;
-  lastMotionEvalMs = -Infinity;
-  lastCvEvalMs = -Infinity;
-  motionDetector.reset();
-  cardGate.reset();
-  renderIdentifiedCards([]);
-  setBadge("Idle", "idle");
-  aiStatusMsg.textContent = "Hand reset. Waiting for next card peel...";
-  renderStageCanvas();
-  if (syncObs && settings.autoSendObs) {
-    void resetOverlayHand(false);
-  }
-}
+  permStatusBadge.className = "status-pill reading";
+  permStatusBadge.textContent = "Waiting for Permission...";
 
-function canvasCoords(ev: MouseEvent): { x: number; y: number } {
-  const rect = mainCanvas.getBoundingClientRect();
-  return {
-    x: (ev.clientX - rect.left) * (mainCanvas.width / rect.width),
-    y: (ev.clientY - rect.top) * (mainCanvas.height / rect.height),
-  };
+  // Probe permission only if no active session is already streaming (avoids conflicting with active tracks)
+  let probe: MediaStream | null = null;
+  try {
+    if (activeSessions.size === 0) {
+      probe = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+    }
+    const allDevices = await navigator.mediaDevices.enumerateDevices();
+    probe?.getTracks().forEach((t) => t.stop());
+    probe = null;
+
+    const videos = allDevices.filter((d) => d.kind === "videoinput" && d.deviceId);
+    const labelCounts = new Map<string, number>();
+    for (const v of videos) {
+      if (v.label) labelCounts.set(v.label, (labelCounts.get(v.label) ?? 0) + 1);
+    }
+    const seen = new Map<string, number>();
+    discoveredCameras = videos.map((v, idx) => {
+      let label = v.label || `USB Camera #${idx + 1}`;
+      if (v.label && (labelCounts.get(v.label) ?? 0) > 1) {
+        const n = (seen.get(v.label) ?? 0) + 1;
+        seen.set(v.label, n);
+        label = `${v.label} (#${n})`;
+      }
+      return { deviceId: v.deviceId, label };
+    });
+
+    permStatusBadge.className = "status-pill confirmed";
+    permStatusBadge.textContent = `${discoveredCameras.length} Found`;
+    permStatusHint.textContent =
+      discoveredCameras.length > 0
+        ? "Toggle the checkboxes below to choose which cameras to use for your poker seats."
+        : "Permission granted, but no webcams were detected on this device.";
+
+    saveSettings();
+    await reconcileCameraSessions();
+  } catch (err) {
+    probe?.getTracks().forEach((t) => t.stop());
+    permStatusBadge.className = "status-pill error";
+    permStatusBadge.textContent = "Permission Needed";
+    const msg = err instanceof Error ? err.message : String(err);
+    permStatusHint.textContent = `Click "Allow / Refresh Cameras" to grant camera permission (${msg}).`;
+    renderDeviceChooser();
+  }
 }
 
 // Event listeners
-toggleCameraBtn.addEventListener("click", async () => {
-  if (activeStream) {
-    stopCamera();
-  } else {
-    try {
-      await startCamera();
-    } catch (err) {
-      alert(`Could not open webcam: ${err instanceof Error ? err.message : String(err)}`);
-    }
+allowCamerasBtn.addEventListener("click", () => {
+  void requestCameraPermissionsAndList();
+});
+
+enableAllCamsBtn.addEventListener("click", () => {
+  discoveredCameras.forEach((cam, idx) => {
+    getCameraPref(cam.deviceId, idx).enabled = true;
+  });
+  saveSettings();
+  void reconcileCameraSessions();
+});
+
+disableAllCamsBtn.addEventListener("click", () => {
+  discoveredCameras.forEach((cam, idx) => {
+    getCameraPref(cam.deviceId, idx).enabled = false;
+  });
+  saveSettings();
+  void reconcileCameraSessions();
+});
+
+resetAllBtn.addEventListener("click", () => {
+  for (const s of activeSessions.values()) {
+    s.resetHand();
   }
-});
-
-cameraSelect.addEventListener("change", async () => {
-  if (!activeStream) return;
-  try {
-    await startCamera();
-  } catch (err) {
-    alert(`Could not switch webcam: ${err instanceof Error ? err.message : String(err)}`);
+  if (settings.autoSendObs) {
+    void fetch("/api/overlay/reset", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tableId: settings.tableId, immediate: false }),
+    });
   }
-});
-
-identifyNowBtn.addEventListener("click", () => {
-  void identifyCurrentFrame("manual");
-});
-
-freezeBtn.addEventListener("click", () => {
-  isFrozen = !isFrozen;
-  freezeBtn.textContent = isFrozen ? "Resume Live" : "Freeze Frame";
-});
-
-resetHandBtn.addEventListener("click", () => {
-  resetHandState();
 });
 
 autoSettleEl.addEventListener("change", () => {
@@ -983,81 +649,113 @@ autoSettleEl.addEventListener("change", () => {
 
 cardGateEl.addEventListener("change", () => {
   settings.cardGate = cardGateEl.checked;
-  bestSettleFrame = null;
-  bestSettleMad = Infinity;
-  cardGate.reset();
-  motionDetector.reset();
   saveSettings();
 });
 
 imageInput.addEventListener("change", () => {
   const file = imageInput.files?.[0];
   if (!file) return;
-  stopCamera();
-  emptyHint.classList.add("hidden");
-
-  const img = new Image();
-  img.onload = () => {
-    workCanvas.width = img.width;
-    workCanvas.height = img.height;
-    workCtx.drawImage(img, 0, 0);
-    const frame = workCtx.getImageData(0, 0, img.width, img.height);
-    lastFrameRgba = { width: img.width, height: img.height, data: frame.data };
-    identifyNowBtn.disabled = false;
-    resetHandState(false);
-    URL.revokeObjectURL(img.src);
-    void identifyCurrentFrame("test image");
+  const reader = new FileReader();
+  reader.onload = async () => {
+    const dataUrl = typeof reader.result === "string" ? reader.result : "";
+    if (!dataUrl) return;
+    aiMsReadout.textContent = "AI: Reading...";
+    try {
+      const res = await fetch("/api/recognition/events", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          event_id: `evt_test_${Date.now()}`,
+          table_id: settings.tableId,
+          seat_id: "seat_01",
+          camera_id: "test_upload",
+          playerName: "Test Upload",
+          image: dataUrl,
+          provider: settings.provider,
+          model: vlmModelEl.value.trim() || undefined,
+          baseUrl: vlmBaseUrlEl.value.trim() || undefined,
+          apiKey: vlmApiKeyEl.value.trim() || undefined,
+          publishToOverlay: settings.autoSendObs,
+        }),
+      });
+      const json = (await res.json()) as { durationMs?: number; card?: string; error?: string };
+      if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
+      if (typeof json.durationMs === "number") {
+        aiMsReadout.textContent = `AI: ${json.durationMs.toFixed(0)} ms`;
+      }
+      obsCopyHint.textContent = `Test image result: ${json.card || "No readable cards"}`;
+      obsCopyHint.className = "cal-status";
+    } catch (err) {
+      obsCopyHint.textContent = err instanceof Error ? err.message : String(err);
+      obsCopyHint.className = "cal-status error";
+    }
   };
-  img.src = URL.createObjectURL(file);
+  reader.readAsDataURL(file);
 });
 
-drawRoiBtn.addEventListener("click", () => {
-  isDrawingRoiMode = !isDrawingRoiMode;
-  drawRoiBtn.classList.toggle("active-mode", isDrawingRoiMode);
-  drawRoiBtn.textContent = isDrawingRoiMode ? "Drag on Video..." : "Set Peel Zone";
-});
-
-clearRoiBtn.addEventListener("click", () => {
-  settings.roiNorm = null;
-  clearRoiBtn.hidden = true;
+tableIdInput.addEventListener("change", () => {
+  const cleaned = tableIdInput.value.trim().replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
+  settings.tableId = cleaned || makeRoomId();
+  tableIdInput.value = settings.tableId;
   saveSettings();
-  resetHandState();
+  updateOverlayLinks();
+  reconnectOverlayStream();
+  void syncOverlayConfigToServer();
+  void syncActiveSeatsToOverlay();
 });
 
-mainCanvas.addEventListener("mousedown", (ev) => {
-  if (!isDrawingRoiMode) return;
-  dragStart = canvasCoords(ev);
-  dragCurrent = dragStart;
+newTableBtn.addEventListener("click", () => {
+  settings.tableId = makeRoomId();
+  tableIdInput.value = settings.tableId;
+  obsCopyHint.textContent = "";
+  saveSettings();
+  updateOverlayLinks();
+  reconnectOverlayStream();
+  void syncOverlayConfigToServer();
+  void syncActiveSeatsToOverlay();
 });
 
-mainCanvas.addEventListener("mousemove", (ev) => {
-  if (!isDrawingRoiMode || !dragStart) return;
-  dragCurrent = canvasCoords(ev);
-  if (!activeStream || isFrozen) renderStageCanvas();
+clearObsBtn.addEventListener("click", () => {
+  void fetch("/api/overlay/reset", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ tableId: settings.tableId, immediate: true }),
+  });
 });
 
-mainCanvas.addEventListener("mouseup", (ev) => {
-  if (!isDrawingRoiMode || !dragStart) return;
-  const end = canvasCoords(ev);
-  const x0 = Math.max(0, Math.min(dragStart.x, end.x)) / mainCanvas.width;
-  const y0 = Math.max(0, Math.min(dragStart.y, end.y)) / mainCanvas.height;
-  const x1 = Math.min(1, Math.max(dragStart.x, end.x)) / mainCanvas.width;
-  const y1 = Math.min(1, Math.max(dragStart.y, end.y)) / mainCanvas.height;
-
-  dragStart = null;
-  dragCurrent = null;
-  isDrawingRoiMode = false;
-  drawRoiBtn.classList.remove("active-mode");
-  drawRoiBtn.textContent = "Set Peel Zone";
-
-  if (x1 - x0 > 0.05 && y1 - y0 > 0.05) {
-    settings.roiNorm = [x0, y0, x1, y1];
-    clearRoiBtn.hidden = false;
-    saveSettings();
-    resetHandState();
-  } else if (!activeStream || isFrozen) {
-    renderStageCanvas();
+copyObsUrlBtn.addEventListener("click", async () => {
+  const url = buildOverlayUrl();
+  try {
+    await navigator.clipboard.writeText(url);
+    obsCopyHint.textContent = `Copied: ${url}`;
+    obsCopyHint.className = "cal-status";
+  } catch {
+    obsCopyHint.textContent = `OBS URL: ${url}`;
+    obsCopyHint.className = "cal-status";
   }
+});
+
+function readObsConfigFromInputs(): void {
+  settings.obsConfig = {
+    ...settings.obsConfig,
+    delaySec: Math.max(0, Math.min(600, Number(obsDelaySecEl.value) || 0)),
+    position: obsPositionEl.value as OverlayPosition,
+    scale: Number(obsScaleEl.value) || 1,
+    fourColor: obsFourColorEl.checked,
+    showFoldedBacks: obsShowBacksEl.checked,
+  };
+  saveSettings();
+  void syncOverlayConfigToServer();
+}
+
+obsDelaySecEl.addEventListener("change", readObsConfigFromInputs);
+obsPositionEl.addEventListener("change", readObsConfigFromInputs);
+obsScaleEl.addEventListener("change", readObsConfigFromInputs);
+obsFourColorEl.addEventListener("change", readObsConfigFromInputs);
+obsShowBacksEl.addEventListener("change", readObsConfigFromInputs);
+autoSendObsEl.addEventListener("change", () => {
+  settings.autoSendObs = autoSendObsEl.checked;
+  saveSettings();
 });
 
 vlmProviderEl.addEventListener("change", () => {
@@ -1068,23 +766,16 @@ vlmProviderEl.addEventListener("change", () => {
 
 vlmModelEl.addEventListener("input", () => {
   const val = vlmModelEl.value.trim();
-  if (val) {
-    settings.models[settings.provider] = val;
-  } else {
-    delete settings.models[settings.provider];
-  }
+  if (val) settings.models[settings.provider] = val;
+  else delete settings.models[settings.provider];
   saveSettings();
-  const effectiveModel = val || serverConfig?.providers[settings.provider]?.defaultModel || "default";
-  providerReadout.textContent = `Provider: ${settings.provider} (${effectiveModel})`;
+  providerReadout.textContent = `Provider: ${settings.provider} (${val || "default"})`;
 });
 
 vlmBaseUrlEl.addEventListener("input", () => {
   const val = vlmBaseUrlEl.value.trim();
-  if (val) {
-    settings.baseUrls[settings.provider] = val;
-  } else {
-    delete settings.baseUrls[settings.provider];
-  }
+  if (val) settings.baseUrls[settings.provider] = val;
+  else delete settings.baseUrls[settings.provider];
   saveSettings();
   syncProviderInputs();
 });
@@ -1110,75 +801,27 @@ rememberKeyEl.addEventListener("change", () => {
 });
 
 motionSensitivityEl.addEventListener("change", () => {
-  settings.sensitivity = motionSensitivityEl.value as "sensitive" | "balanced" | "strict";
-  applyMotionSensitivity(settings.sensitivity);
-  motionDetector.reset();
-  saveSettings();
-});
-
-autoSendObsEl.addEventListener("change", () => {
-  settings.autoSendObs = autoSendObsEl.checked;
-  saveSettings();
-});
-
-sendObsBtn.addEventListener("click", () => {
-  if (lastCards.length > 0) {
-    void publishOverlayCards(lastCards);
+  settings.sensitivity = motionSensitivityEl.value as MotionSensitivity;
+  for (const s of activeSessions.values()) {
+    s.applySensitivity(settings.sensitivity);
   }
-});
-
-clearObsBtn.addEventListener("click", () => {
-  void resetOverlayHand(true);
-});
-
-copyObsUrlBtn.addEventListener("click", async () => {
-  const url = `${window.location.origin}/overlay`;
-  try {
-    await navigator.clipboard.writeText(url);
-    obsCopyHint.textContent = `Copied: ${url}`;
-    obsCopyHint.className = "cal-status";
-  } catch {
-    obsCopyHint.textContent = `OBS URL: ${url}`;
-    obsCopyHint.className = "cal-status";
-  }
-});
-
-function readObsConfigFromInputs(): void {
-  settings.obsConfig = {
-    playerName: obsPlayerNameEl.value.trim(),
-    delaySec: Math.max(0, Math.min(600, Number(obsDelaySecEl.value) || 0)),
-    position: obsPositionEl.value as OverlayPosition,
-    scale: Number(obsScaleEl.value) || 1,
-    fourColor: obsFourColorEl.checked,
-    showFoldedBacks: obsShowBacksEl.checked,
-  };
   saveSettings();
-  void syncOverlayConfigToServer();
-}
-
-obsPlayerNameEl.addEventListener("input", readObsConfigFromInputs);
-obsDelaySecEl.addEventListener("change", readObsConfigFromInputs);
-obsPositionEl.addEventListener("change", readObsConfigFromInputs);
-obsScaleEl.addEventListener("change", readObsConfigFromInputs);
-obsFourColorEl.addEventListener("change", readObsConfigFromInputs);
-obsShowBacksEl.addEventListener("change", readObsConfigFromInputs);
+});
 
 // Boot
 void (async () => {
+  tableIdInput.value = settings.tableId;
   autoSettleEl.checked = settings.autoSettle;
   cardGateEl.checked = settings.cardGate;
   autoSendObsEl.checked = settings.autoSendObs;
-  obsPlayerNameEl.value = settings.obsConfig.playerName;
   obsDelaySecEl.value = String(settings.obsConfig.delaySec);
   obsPositionEl.value = settings.obsConfig.position;
   obsScaleEl.value = String(settings.obsConfig.scale);
   obsFourColorEl.checked = settings.obsConfig.fourColor;
   obsShowBacksEl.checked = settings.obsConfig.showFoldedBacks;
-
   motionSensitivityEl.value = settings.sensitivity;
   rememberKeyEl.checked = settings.rememberKey;
-  clearRoiBtn.hidden = settings.roiNorm === null;
-  applyMotionSensitivity(settings.sensitivity);
+  updateOverlayLinks();
 
   try {
     const [cfgRes, tplRes] = await Promise.all([fetch("/api/vlm/config"), fetch("/api/templates")]);
@@ -1194,22 +837,15 @@ void (async () => {
       cvRecognizer = new CardRecognizer(cvCfg.recognizer, lib, cvCfg.detector);
     }
   } catch {
-    // Ignore offline config/template fetch failure during initial boot
+    // Ignore transient boot fetch failures
   }
 
-  await syncOverlayConfigToServer();
-  const obsEs = new EventSource("/api/overlay/stream?role=control");
-  obsEs.addEventListener("state", (ev) => {
-    try {
-      renderObsStatus(JSON.parse((ev as MessageEvent<string>).data) as OverlayControlSnapshot);
-    } catch {
-      // Ignore malformed SSE payload
-    }
-  });
-
   syncProviderInputs();
+  await syncOverlayConfigToServer();
+  reconnectOverlayStream();
+
   navigator.mediaDevices?.addEventListener?.("devicechange", () => {
-    void populateCameras();
+    void requestCameraPermissionsAndList();
   });
-  await populateCameras();
+  await requestCameraPermissionsAndList();
 })();

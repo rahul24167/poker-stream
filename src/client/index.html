@@ -3,19 +3,18 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Poker Stream — AI Peel Vision Detector</title>
+    <title>Poker Stream — Multi-Camera Hole Card & OBS Studio Web App</title>
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
     <header class="topbar">
       <div class="brand">
-        <span class="badge">AI</span>
-        <h1>Poker Hole-Card Detector</h1>
-        <span class="sub">Peel Motion Trigger + Vision AI</span>
+        <span class="badge">LIVE</span>
+        <h1>Poker Stream</h1>
+        <span class="sub">Browser Multi-Camera Capture + OBS Overlay</span>
       </div>
       <div class="stats" id="statsBar">
-        <span id="fpsReadout">FPS: --</span>
-        <span id="motionReadout">Motion: Idle</span>
+        <span id="camerasCountReadout">0 / 0 Cameras Active</span>
         <span id="aiMsReadout">AI: -- ms</span>
         <span id="providerReadout">Provider: --</span>
       </div>
@@ -23,9 +22,9 @@
 
     <section class="controls">
       <div class="control-group">
-        <label for="cameraSelect">Camera</label>
-        <select id="cameraSelect"></select>
-        <button id="toggleCameraBtn" class="btn primary">Start Camera</button>
+        <button id="allowCamerasBtn" class="btn primary">Allow / Refresh Cameras</button>
+        <button id="enableAllCamsBtn" class="btn secondary">Use All</button>
+        <button id="disableAllCamsBtn" class="btn secondary">Disable All</button>
       </div>
 
       <div class="control-group">
@@ -33,69 +32,64 @@
           Test Image
           <input type="file" id="imageInput" accept="image/*" hidden />
         </label>
-        <button id="identifyNowBtn" class="btn primary" disabled>Identify Now (AI)</button>
-        <button id="freezeBtn" class="btn secondary" disabled>Freeze Frame</button>
-        <button id="resetHandBtn" class="btn secondary">Reset Hand</button>
+        <button id="resetAllBtn" class="btn secondary">Reset All Hands</button>
       </div>
 
       <div class="control-group">
-        <button id="drawRoiBtn" class="btn secondary">Set Peel Zone</button>
-        <button id="clearRoiBtn" class="btn secondary" hidden>Clear Zone</button>
         <label class="checkbox-label">
           <input type="checkbox" id="autoSettleEl" checked />
           Auto on Peel
         </label>
-        <label class="checkbox-label" title="Wait until local CV sees card corners before calling AI (skips face-down hands)">
+        <label class="checkbox-label" title="Verify card corner rank + suit visibility locally before calling AI">
           <input type="checkbox" id="cardGateEl" checked />
-          Card-Corner Gate
+          Card Visibility Gate
         </label>
       </div>
     </section>
 
     <main class="workspace">
       <div class="stage-pane">
-        <div class="canvas-wrap">
-          <canvas id="mainCanvas" width="1024" height="576"></canvas>
-          <div class="empty-hint" id="emptyHint">
-            Select a USB webcam and click <strong>Start Camera</strong>, or upload a card photo via <strong>Test Image</strong>.
-            <br />Tip: Click <strong>Set Peel Zone</strong> to crop tightly around your card-peel spot for best AI accuracy.
+        <section class="panel device-chooser-panel">
+          <div class="panel-head">
+            <h2>Connected Cameras — Choose Which to Use</h2>
+            <span id="permStatusBadge" class="status-pill">Requesting Permission...</span>
+          </div>
+          <p class="hint" id="permStatusHint">
+            Allow camera permission in your browser to list all connected webcams, then toggle which cameras should monitor poker seats.
+          </p>
+          <div id="cameraDevicesList" class="devices-list"></div>
+        </section>
+
+        <div id="camerasGrid" class="cameras-grid">
+          <div class="empty-grid-hint" id="emptyGridHint">
+            Enable one or more cameras above (or upload a photo via <strong>Test Image</strong>) to start live card-peel monitoring.
           </div>
         </div>
-        <video id="videoEl" autoplay playsinline muted hidden></video>
       </div>
 
       <aside class="side-pane">
         <section class="panel">
           <div class="panel-head">
-            <h2>Identified Hole Cards</h2>
-            <span id="handStateBadge" class="status-pill">Idle</span>
-          </div>
-          <p class="hint" id="aiStatusMsg">Waiting for a peeled hand or Test Image...</p>
-          <div class="card-slots" id="confirmedCards">
-            <div class="empty-cards">Waiting for card peel...</div>
-          </div>
-        </section>
-
-        <section class="panel">
-          <div class="panel-head">
             <h2>OBS Broadcast Overlay</h2>
             <span id="obsViewersBadge" class="status-pill">0 OBS</span>
           </div>
-          <p class="hint" id="obsBroadcastStatus">On Air: Hidden · 0s delay</p>
+          <p class="hint" id="obsBroadcastStatus">On Air: Waiting · 0s delay</p>
           <div class="cal-form">
+            <div class="cal-row">
+              <label for="tableIdInput">Table ID</label>
+              <div class="inline-field">
+                <input id="tableIdInput" type="text" placeholder="tbl_..." />
+                <button id="newTableBtn" class="btn secondary small" title="Generate a fresh private OBS room URL">New</button>
+              </div>
+            </div>
             <label class="checkbox-label small-check">
               <input type="checkbox" id="autoSendObsEl" checked />
-              Auto-send identified cards &amp; resets to OBS
+              Auto-send identified cards to OBS
             </label>
             <div class="btn-row">
-              <button id="sendObsBtn" class="btn secondary small" disabled>Send to OBS</button>
-              <button id="clearObsBtn" class="btn danger small">Clear Now</button>
-              <button id="copyObsUrlBtn" class="btn secondary small">Copy URL</button>
+              <button id="clearObsBtn" class="btn danger small">Clear Overlay</button>
+              <button id="copyObsUrlBtn" class="btn primary small">Copy OBS URL</button>
               <a id="openObsPreviewLink" class="btn secondary small link-btn" href="/overlay" target="_blank" rel="noopener">Preview ↗</a>
-            </div>
-            <div class="cal-row">
-              <label for="obsPlayerName">Player</label>
-              <input id="obsPlayerName" type="text" placeholder="Hero (blank hides label)" />
             </div>
             <div class="cal-row-split">
               <div class="cal-row">
@@ -137,26 +131,9 @@
         </section>
 
         <section class="panel">
-          <div class="panel-head">
-            <h2>Peel Trigger &amp; Crop Sent to AI</h2>
-            <span id="cropDimsLabel" class="hint-inline">--</span>
-          </div>
-          <div class="motion-meter-wrap">
-            <div class="motion-meter-track">
-              <div id="motionMeterBar" class="motion-meter-fill"></div>
-            </div>
-            <span id="motionMadText" class="motion-mad">MAD 0.0</span>
-          </div>
-          <div class="crop-preview-wrap">
-            <canvas id="cropPreviewCanvas" width="280" height="160"></canvas>
-            <div id="cropEmptyHint" class="crop-empty">No frame sent yet</div>
-          </div>
-        </section>
-
-        <section class="panel">
           <h2>AI Vision Provider</h2>
           <p class="hint">
-            Supports <strong>Gemini API</strong>, local <strong>Ollama</strong> (<code>qwen2.5vl</code> / <code>moondream</code>), or any <strong>OpenAI-compatible</strong> server (LM Studio, vLLM, OpenAI).
+            Uses <strong>Gemini API</strong>, <strong>OpenAI-compatible</strong> APIs, or local <strong>Ollama</strong> when hosted alongside one.
           </p>
           <div class="cal-form">
             <div class="cal-row">
@@ -164,7 +141,7 @@
               <select id="vlmProvider">
                 <option value="gemini">Gemini API</option>
                 <option value="ollama">Ollama (Local)</option>
-                <option value="openai">OpenAI / Local Compatible</option>
+                <option value="openai">OpenAI / Compatible</option>
               </select>
             </div>
             <div class="cal-row">
@@ -177,7 +154,7 @@
             </div>
             <div class="cal-row">
               <label for="vlmApiKey">API Key</label>
-              <input id="vlmApiKey" type="password" autocomplete="off" placeholder="Optional if set in server env" />
+              <input id="vlmApiKey" type="password" autocomplete="off" placeholder="Optional if set on server" />
             </div>
             <div class="cal-row">
               <label for="motionSensitivity">Motion</label>

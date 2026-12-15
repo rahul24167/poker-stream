@@ -1,0 +1,722 @@
+import { SUIT_UNICODE, createDefaultConfig } from "../cv/config.js";
+import { analyzeFrame } from "../cv/pipeline.js";
+import type { CardRecognizer } from "../cv/recognizer.js";
+import type { Box, RgbaFrame } from "../cv/types.js";
+import { CardCornerGate, evaluateCvPredictions, type CardGateStepResult } from "../vlm/cardGate.js";
+import { assessBrowserCropQuality, type BrowserQualityMetrics } from "../vlm/frameQuality.js";
+import {
+  PeelMotionDetector,
+  computeRoiRect,
+  type MotionStepResult,
+} from "../vlm/motion.js";
+import type { VlmCardResult, VlmIdentifyResponse, VlmProvider } from "../vlm/types.js";
+
+export type MotionSensitivity = "sensitive" | "balanced" | "strict";
+
+export interface RecognitionPayloadConfig {
+  tableId: string;
+  provider: VlmProvider;
+  model?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  autoSendObs: boolean;
+  autoSettle: boolean;
+  cardGate: boolean;
+}
+
+export interface CameraTileElements {
+  root: HTMLDivElement;
+  canvas: HTMLCanvasElement;
+  cropCanvas: HTMLCanvasElement;
+  statusBadge: HTMLSpanElement;
+  fpsText: HTMLSpanElement;
+  madText: HTMLSpanElement;
+  cardsRow: HTMLDivElement;
+  notesText: HTMLParagraphElement;
+  roiBtn: HTMLButtonElement;
+  clearRoiBtn: HTMLButtonElement;
+  identifyBtn: HTMLButtonElement;
+  resetBtn: HTMLButtonElement;
+  freezeBtn: HTMLButtonElement;
+}
+
+export interface CameraSessionCallbacks {
+  getConfig: () => RecognitionPayloadConfig;
+  getRecognizer: () => CardRecognizer | null;
+  onRoiChange: (deviceId: string, roiNorm: [number, number, number, number] | null) => void;
+  onResult: (seatId: string, cards: VlmCardResult[], durationMs?: number) => void;
+  onError: (seatId: string, message: string) => void;
+}
+
+const DEFAULT_PEEL_ROI: [number, number, number, number] = [0.15, 0.35, 0.85, 0.98];
+
+function isDuplicateVideoFrame(prev: RgbaFrame | null, curr: RgbaFrame): boolean {
+  if (!prev || prev.width !== curr.width || prev.height !== curr.height) return false;
+  const len = curr.data.length;
+  const step = Math.max(4, Math.floor(len / 256) & ~3);
+  for (let i = 0; i < len; i += step) {
+    if (
+      prev.data[i] !== curr.data[i] ||
+      prev.data[i + 1] !== curr.data[i + 1] ||
+      prev.data[i + 2] !== curr.data[i + 2]
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function cloneFrame(frame: RgbaFrame): RgbaFrame {
+  return {
+    width: frame.width,
+    height: frame.height,
+    data: new Uint8ClampedArray(frame.data),
+  };
+}
+
+/**
+ * Manages one live browser webcam seat: getUserMedia stream, ROI drawing,
+ * motion + card-corner visibility gating, quality filtering, cropping, and
+ * recognition API submission.
+ */
+export class BrowserCameraSession {
+  public readonly deviceId: string;
+  public readonly seatId: string;
+  public readonly cameraId: string;
+  public playerName: string;
+  public deviceLabel: string;
+  public roiNorm: [number, number, number, number] | null;
+
+  public connected = false;
+  public lastError: string | null = null;
+  public cards: VlmCardResult[] = [];
+  public fps = 0;
+
+  private readonly cvCfg = createDefaultConfig();
+  private readonly motionDetector = new PeelMotionDetector();
+  private readonly cardGate = new CardCornerGate();
+  private readonly callbacks: CameraSessionCallbacks;
+  private readonly ui: CameraTileElements;
+
+  private readonly videoEl: HTMLVideoElement;
+  private readonly workCanvas = document.createElement("canvas");
+  private readonly workCtx = this.workCanvas.getContext("2d", { willReadFrequently: true })!;
+  private readonly cropCanvas = document.createElement("canvas");
+  private readonly cropCtx = this.cropCanvas.getContext("2d")!;
+  private readonly cvCanvas = document.createElement("canvas");
+  private readonly cvCtx = this.cvCanvas.getContext("2d", { willReadFrequently: true })!;
+  private readonly stageCtx: CanvasRenderingContext2D;
+  private readonly cropPreviewCtx: CanvasRenderingContext2D;
+
+  private stream: MediaStream | null = null;
+  private rafId: number | null = null;
+  private isFrozen = false;
+  private isIdentifying = false;
+  private handEpoch = 0;
+  private abortController: AbortController | null = null;
+  private lastFrame: RgbaFrame | null = null;
+  private prevMotionFrame: RgbaFrame | null = null;
+  private bestCandidateFrame: RgbaFrame | null = null;
+  private bestCandidateScore = -1;
+  private lastFrameTime = performance.now();
+  private lastMotionEvalMs = -Infinity;
+  private lastCvEvalMs = -Infinity;
+  private lastCardRoi: Box | null = null;
+
+  private isDrawingRoi = false;
+  private dragStart: { x: number; y: number } | null = null;
+  private dragCurrent: { x: number; y: number } | null = null;
+
+  private lastMotionStep: MotionStepResult = {
+    state: "idle",
+    mad: 0,
+    stillFrames: 0,
+    settleTarget: this.motionDetector.cfg.settleFrames,
+    shouldTrigger: false,
+  };
+  private lastGateStep: CardGateStepResult = {
+    state: "watching",
+    shouldTrigger: false,
+    captureBest: false,
+    resetBest: false,
+    signal: { hasCorner: false, acceptedCount: 0, shapeCount: 0, maxConfidence: 0, score: 0, mad: 0 },
+  };
+
+  constructor(
+    opts: {
+      deviceId: string;
+      deviceLabel: string;
+      seatId: string;
+      cameraId: string;
+      playerName: string;
+      roiNorm: [number, number, number, number] | null;
+      sensitivity: MotionSensitivity;
+    },
+    ui: CameraTileElements,
+    callbacks: CameraSessionCallbacks
+  ) {
+    this.deviceId = opts.deviceId;
+    this.deviceLabel = opts.deviceLabel;
+    this.seatId = opts.seatId;
+    this.cameraId = opts.cameraId;
+    this.playerName = opts.playerName;
+    this.roiNorm = opts.roiNorm ? [...opts.roiNorm] : [...DEFAULT_PEEL_ROI];
+    this.ui = ui;
+    this.callbacks = callbacks;
+
+    this.videoEl = document.createElement("video");
+    this.videoEl.autoplay = true;
+    this.videoEl.playsInline = true;
+    this.videoEl.muted = true;
+
+    this.stageCtx = ui.canvas.getContext("2d", { willReadFrequently: true })!;
+    this.cropPreviewCtx = ui.cropCanvas.getContext("2d")!;
+
+    this.applySensitivity(opts.sensitivity);
+    this.bindUi();
+    this.renderCards([]);
+    this.setBadge("Connecting...", "reading");
+  }
+
+  public applySensitivity(level: MotionSensitivity): void {
+    if (level === "sensitive") {
+      this.motionDetector.cfg.motionStartMad = 2.8;
+      this.motionDetector.cfg.motionStopMad = 2.4;
+      this.motionDetector.cfg.minMotionFrames = 1;
+      this.motionDetector.cfg.settleFrames = 4;
+      this.motionDetector.cfg.settleMs = 280;
+      this.motionDetector.cfg.minCooldownMs = 2000;
+    } else if (level === "strict") {
+      this.motionDetector.cfg.motionStartMad = 5.0;
+      this.motionDetector.cfg.motionStopMad = 3.3;
+      this.motionDetector.cfg.minMotionFrames = 2;
+      this.motionDetector.cfg.settleFrames = 7;
+      this.motionDetector.cfg.settleMs = 500;
+      this.motionDetector.cfg.minCooldownMs = 3500;
+    } else {
+      this.motionDetector.cfg.motionStartMad = 3.6;
+      this.motionDetector.cfg.motionStopMad = 2.9;
+      this.motionDetector.cfg.minMotionFrames = 2;
+      this.motionDetector.cfg.settleFrames = 5;
+      this.motionDetector.cfg.settleMs = 350;
+      this.motionDetector.cfg.minCooldownMs = 2500;
+    }
+  }
+
+  public async start(): Promise<void> {
+    this.stopStreamOnly();
+    try {
+      this.stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          deviceId: { exact: this.deviceId },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        },
+        audio: false,
+      });
+      this.videoEl.srcObject = this.stream;
+      await this.videoEl.play();
+      this.connected = true;
+      this.lastError = null;
+      this.isFrozen = false;
+      this.ui.freezeBtn.disabled = false;
+      this.ui.freezeBtn.textContent = "Freeze";
+      this.resetDetectors();
+      this.setBadge("IDLE", "idle");
+      this.ui.notesText.textContent = "Watching peel zone for card faces...";
+      if (this.rafId === null) {
+        this.rafId = requestAnimationFrame(() => this.loop());
+      }
+    } catch (err) {
+      this.connected = false;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.lastError = msg;
+      this.setBadge("Error", "error");
+      this.ui.notesText.textContent = `Camera blocked or unavailable: ${msg}`;
+      throw err;
+    }
+  }
+
+  public stop(): void {
+    this.handEpoch++;
+    this.abortController?.abort();
+    this.abortController = null;
+    this.stopStreamOnly();
+    this.connected = false;
+  }
+
+  private stopStreamOnly(): void {
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    if (this.stream) {
+      this.stream.getTracks().forEach((t) => t.stop());
+      this.stream = null;
+    }
+    this.videoEl.srcObject = null;
+  }
+
+  private resetDetectors(): void {
+    this.bestCandidateFrame = null;
+    this.bestCandidateScore = -1;
+    this.prevMotionFrame = null;
+    this.lastMotionEvalMs = -Infinity;
+    this.lastCvEvalMs = -Infinity;
+    this.motionDetector.reset();
+    this.cardGate.reset();
+  }
+
+  public resetHand(): void {
+    this.handEpoch++;
+    this.abortController?.abort();
+    this.abortController = null;
+    this.isIdentifying = false;
+    this.ui.identifyBtn.disabled = !this.lastFrame;
+    this.cards = [];
+    this.lastCardRoi = null;
+    this.resetDetectors();
+    this.renderCards([]);
+    this.setBadge("IDLE", "idle");
+    this.ui.notesText.textContent = "Seat reset. Ready for next card peel.";
+    this.renderCanvas();
+  }
+
+  public setPlayerName(name: string): void {
+    this.playerName = name.trim() || this.seatId;
+    const titleEl = this.ui.root.querySelector(".seat-label");
+    if (titleEl) {
+      titleEl.textContent = this.playerName;
+    }
+    this.renderCanvas();
+  }
+
+  private bindUi(): void {
+    this.ui.roiBtn.addEventListener("click", () => {
+      this.isDrawingRoi = !this.isDrawingRoi;
+      this.dragStart = null;
+      this.dragCurrent = null;
+      this.ui.roiBtn.classList.toggle("active-mode", this.isDrawingRoi);
+      this.ui.roiBtn.textContent = this.isDrawingRoi ? "Drag Zone..." : "Set Zone";
+    });
+
+    this.ui.clearRoiBtn.addEventListener("click", () => {
+      this.roiNorm = null;
+      this.callbacks.onRoiChange(this.deviceId, null);
+      this.resetDetectors();
+      this.renderCanvas();
+    });
+
+    this.ui.identifyBtn.addEventListener("click", () => {
+      void this.submitFrame("manual");
+    });
+
+    this.ui.resetBtn.addEventListener("click", () => {
+      this.resetHand();
+    });
+
+    this.ui.freezeBtn.addEventListener("click", () => {
+      this.isFrozen = !this.isFrozen;
+      this.ui.freezeBtn.textContent = this.isFrozen ? "Resume" : "Freeze";
+    });
+
+    const canvasCoords = (ev: MouseEvent) => {
+      const rect = this.ui.canvas.getBoundingClientRect();
+      return {
+        x: (ev.clientX - rect.left) * (this.ui.canvas.width / Math.max(1, rect.width)),
+        y: (ev.clientY - rect.top) * (this.ui.canvas.height / Math.max(1, rect.height)),
+      };
+    };
+
+    this.ui.canvas.addEventListener("mousedown", (ev) => {
+      if (!this.isDrawingRoi) return;
+      this.dragStart = canvasCoords(ev);
+      this.dragCurrent = this.dragStart;
+      this.renderCanvas();
+    });
+
+    window.addEventListener("mousemove", (ev) => {
+      if (!this.isDrawingRoi || !this.dragStart) return;
+      this.dragCurrent = canvasCoords(ev);
+      this.renderCanvas();
+    });
+
+    window.addEventListener("mouseup", () => {
+      if (!this.isDrawingRoi || !this.dragStart || !this.dragCurrent) return;
+      const x0 = Math.max(0, Math.min(this.dragStart.x, this.dragCurrent.x));
+      const y0 = Math.max(0, Math.min(this.dragStart.y, this.dragCurrent.y));
+      const x1 = Math.min(this.ui.canvas.width, Math.max(this.dragStart.x, this.dragCurrent.x));
+      const y1 = Math.min(this.ui.canvas.height, Math.max(this.dragStart.y, this.dragCurrent.y));
+
+      if (x1 - x0 >= 32 && y1 - y0 >= 32) {
+        this.roiNorm = [
+          x0 / this.ui.canvas.width,
+          y0 / this.ui.canvas.height,
+          x1 / this.ui.canvas.width,
+          y1 / this.ui.canvas.height,
+        ];
+        this.callbacks.onRoiChange(this.deviceId, this.roiNorm);
+        this.resetDetectors();
+      }
+      this.isDrawingRoi = false;
+      this.dragStart = null;
+      this.dragCurrent = null;
+      this.ui.roiBtn.classList.remove("active-mode");
+      this.ui.roiBtn.textContent = "Set Zone";
+      this.renderCanvas();
+    });
+  }
+
+  private setBadge(label: string, kind: "idle" | "moving" | "reading" | "confirmed" | "error"): void {
+    this.ui.statusBadge.textContent = label;
+    this.ui.statusBadge.className = kind === "idle" ? "status-pill" : `status-pill ${kind}`;
+  }
+
+  private renderCards(cards: VlmCardResult[]): void {
+    this.ui.cardsRow.innerHTML = "";
+    if (cards.length === 0) {
+      this.ui.cardsRow.innerHTML = `<span class="empty-cards">Waiting for peel...</span>`;
+      return;
+    }
+    for (const c of cards) {
+      const isRed = c.suit === "hearts" || c.suit === "diamonds";
+      const pill = document.createElement("div");
+      pill.className = `playing-card-pill seat-mini${isRed ? " red" : ""}`;
+      pill.innerHTML = `<div class="face">${c.rank}${SUIT_UNICODE[c.suit]}</div><div class="meta">${Math.round(c.confidence * 100)}%</div>`;
+      this.ui.cardsRow.appendChild(pill);
+    }
+  }
+
+  private evaluateCardGate(frame: RgbaFrame, mad: number, nowMs: number): CardGateStepResult {
+    const recognizer = this.callbacks.getRecognizer();
+    if (!recognizer) return this.lastGateStep;
+
+    const roi = computeRoiRect(frame.width, frame.height, this.roiNorm);
+    const scale = Math.min(1, 560 / Math.max(roi.w, roi.h));
+    const outW = Math.max(32, Math.round(roi.w * scale));
+    const outH = Math.max(32, Math.round(roi.h * scale));
+
+    if (this.cvCanvas.width !== outW || this.cvCanvas.height !== outH) {
+      this.cvCanvas.width = outW;
+      this.cvCanvas.height = outH;
+    }
+    this.cvCtx.drawImage(this.workCanvas, roi.x, roi.y, roi.w, roi.h, 0, 0, outW, outH);
+    const imgData = this.cvCtx.getImageData(0, 0, outW, outH);
+    const res = analyzeFrame({ width: outW, height: outH, data: imgData.data }, this.cvCfg, recognizer);
+    const signal = evaluateCvPredictions(res.predictions, mad, outW, outH);
+    return this.cardGate.update(signal, nowMs, !this.isIdentifying);
+  }
+
+  private loop(): void {
+    if (!this.stream) return;
+    if (!this.isFrozen && this.videoEl.readyState >= 2) {
+      const vw = this.videoEl.videoWidth;
+      const vh = this.videoEl.videoHeight;
+      if (vw > 0 && vh > 0) {
+        if (this.workCanvas.width !== vw || this.workCanvas.height !== vh) {
+          this.workCanvas.width = vw;
+          this.workCanvas.height = vh;
+        }
+        this.workCtx.drawImage(this.videoEl, 0, 0, vw, vh);
+        const raw = this.workCtx.getImageData(0, 0, vw, vh);
+        this.lastFrame = { width: vw, height: vh, data: raw.data };
+        this.ui.identifyBtn.disabled = this.isIdentifying;
+
+        const now = performance.now();
+        const dt = now - this.lastFrameTime;
+        this.lastFrameTime = now;
+        if (dt > 0) {
+          const inst = 1000 / dt;
+          this.fps = this.fps > 0 ? this.fps * 0.85 + inst * 0.15 : inst;
+          this.ui.fpsText.textContent = `${this.fps.toFixed(1)} FPS`;
+        }
+
+        const cfg = this.callbacks.getConfig();
+        const useGate = cfg.cardGate && this.callbacks.getRecognizer() !== null;
+        const isDup = isDuplicateVideoFrame(this.prevMotionFrame, this.lastFrame);
+
+        if (!isDup || now - this.lastMotionEvalMs >= 120) {
+          this.lastMotionEvalMs = now;
+          if (!isDup) {
+            this.prevMotionFrame = cloneFrame(this.lastFrame);
+          }
+          this.lastMotionStep = this.motionDetector.update(
+            this.lastFrame,
+            this.roiNorm,
+            now,
+            !this.isIdentifying && !useGate
+          );
+          this.ui.madText.textContent = `MAD ${this.lastMotionStep.mad.toFixed(1)}`;
+
+          if (!useGate) {
+            if (this.lastMotionStep.state === "moving" || this.lastMotionStep.state === "idle") {
+              this.bestCandidateFrame = null;
+              this.bestCandidateScore = -1;
+            } else if (this.lastMotionStep.state === "settling" || this.lastMotionStep.shouldTrigger) {
+              this.recordBestQualityCandidate(this.lastFrame);
+            }
+          }
+        }
+
+        if (useGate && now - this.lastCvEvalMs >= 140) {
+          this.lastCvEvalMs = now;
+          this.lastGateStep = this.evaluateCardGate(this.lastFrame, this.lastMotionStep.mad, now);
+          if (this.lastGateStep.resetBest) {
+            this.bestCandidateFrame = null;
+            this.bestCandidateScore = -1;
+          } else if (this.lastGateStep.captureBest) {
+            this.recordBestQualityCandidate(this.lastFrame);
+          }
+        }
+
+        if (!this.isIdentifying) {
+          if (useGate && this.lastGateStep.state === "bursting") {
+            this.setBadge("Card Visible", "moving");
+          } else if (this.lastMotionStep.state === "moving") {
+            this.setBadge("Movement", "moving");
+          } else if (this.lastMotionStep.state === "settling") {
+            this.setBadge("Capturing", "moving");
+          } else if (this.cards.length > 0) {
+            this.setBadge(
+              this.cards.map((c) => `${c.rank}${SUIT_UNICODE[c.suit]}`).join(" "),
+              "confirmed"
+            );
+          } else {
+            this.setBadge("IDLE", "idle");
+          }
+        }
+
+        this.renderCanvas();
+
+        if (useGate && this.lastGateStep.shouldTrigger && !this.isIdentifying) {
+          const best = this.bestCandidateFrame ?? this.lastFrame;
+          this.lastGateStep = { ...this.lastGateStep, shouldTrigger: false };
+          this.bestCandidateFrame = null;
+          this.bestCandidateScore = -1;
+          void this.submitFrame("card visible", best);
+        } else if (!useGate && cfg.autoSettle && this.lastMotionStep.shouldTrigger && !this.isIdentifying) {
+          const best = this.bestCandidateFrame ?? this.lastFrame;
+          this.lastMotionStep = { ...this.lastMotionStep, shouldTrigger: false };
+          this.bestCandidateFrame = null;
+          this.bestCandidateScore = -1;
+          void this.submitFrame("peel settled", best);
+        }
+      }
+    }
+    this.rafId = requestAnimationFrame(() => this.loop());
+  }
+
+  private recordBestQualityCandidate(frame: RgbaFrame): void {
+    const roi = computeRoiRect(frame.width, frame.height, this.roiNorm);
+    const q = assessBrowserCropQuality(frame, roi);
+    if (q.overallScore > this.bestCandidateScore) {
+      this.bestCandidateScore = q.overallScore;
+      this.bestCandidateFrame = cloneFrame(frame);
+    }
+  }
+
+  private captureCrop(frameOverride?: RgbaFrame): {
+    base64: string;
+    roi: Box;
+    quality: BrowserQualityMetrics;
+  } | null {
+    const src = frameOverride ?? this.lastFrame;
+    if (!src) return null;
+    const roi = computeRoiRect(src.width, src.height, this.roiNorm);
+    const quality = assessBrowserCropQuality(src, roi);
+
+    const cfg = this.callbacks.getConfig();
+    if (this.workCanvas.width !== src.width || this.workCanvas.height !== src.height) {
+      this.workCanvas.width = src.width;
+      this.workCanvas.height = src.height;
+    }
+    const imgData = this.workCtx.createImageData(src.width, src.height);
+    imgData.data.set(src.data);
+    this.workCtx.putImageData(imgData, 0, 0);
+
+    const maxDim = cfg.provider === "ollama" ? 640 : 1280;
+    const scale = Math.min(1, maxDim / Math.max(roi.w, roi.h));
+    const outW = Math.max(1, Math.round(roi.w * scale));
+    const outH = Math.max(1, Math.round(roi.h * scale));
+
+    this.cropCanvas.width = outW;
+    this.cropCanvas.height = outH;
+    this.cropCtx.drawImage(this.workCanvas, roi.x, roi.y, roi.w, roi.h, 0, 0, outW, outH);
+
+    this.ui.cropCanvas.width = outW;
+    this.ui.cropCanvas.height = outH;
+    this.cropPreviewCtx.drawImage(this.cropCanvas, 0, 0);
+
+    return {
+      base64: this.cropCanvas.toDataURL("image/jpeg", 0.92),
+      roi,
+      quality,
+    };
+  }
+
+  public async submitFrame(reason: string, frameOverride?: RgbaFrame): Promise<void> {
+    if (this.isIdentifying) return;
+    const captured = this.captureCrop(frameOverride);
+    if (!captured) return;
+
+    if (reason !== "manual" && !captured.quality.passed) {
+      this.setBadge("Rejected", "idle");
+      this.ui.notesText.textContent = `Skipped poor frame (${captured.quality.rejectReason}).`;
+      return;
+    }
+
+    const cfg = this.callbacks.getConfig();
+    const epochAtStart = this.handEpoch;
+    const prevCards = this.cards;
+    const controller = new AbortController();
+    this.abortController = controller;
+    this.isIdentifying = true;
+    this.ui.identifyBtn.disabled = true;
+    this.setBadge("AI Reading...", "reading");
+    this.ui.notesText.textContent = `Sending crop (${reason}) to ${cfg.provider}...`;
+
+    try {
+      const eventId = `evt_${Date.now()}_${this.seatId}`;
+      const res = await fetch("/api/recognition/events", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          event_id: eventId,
+          table_id: cfg.tableId,
+          seat_id: this.seatId,
+          camera_id: this.cameraId,
+          playerName: this.playerName,
+          timestamp: new Date().toISOString(),
+          image: captured.base64,
+          provider: cfg.provider,
+          model: cfg.model,
+          baseUrl: cfg.baseUrl,
+          apiKey: cfg.apiKey,
+          maxCards: 2,
+          publishToOverlay: cfg.autoSendObs,
+        }),
+      });
+
+      const json = (await res.json()) as
+        | { cards?: VlmCardResult[]; notes?: string; durationMs?: number; error?: string }
+        | { error?: string };
+      if (epochAtStart !== this.handEpoch) return;
+      if (!res.ok) {
+        throw new Error(json.error || `HTTP ${res.status}`);
+      }
+
+      const nextCards = Array.isArray((json as VlmIdentifyResponse).cards)
+        ? (json as VlmIdentifyResponse).cards
+        : [];
+      if (nextCards.length > 0) {
+        this.cards = nextCards;
+        this.lastCardRoi = captured.roi;
+        this.renderCards(nextCards);
+        this.setBadge(
+          nextCards.map((c) => `${c.rank}${SUIT_UNICODE[c.suit]}`).join(" "),
+          "confirmed"
+        );
+        this.ui.notesText.textContent =
+          (json as { notes?: string }).notes || `Identified (${reason}).`;
+        this.callbacks.onResult(
+          this.seatId,
+          nextCards,
+          (json as { durationMs?: number }).durationMs
+        );
+      } else if (reason !== "manual" && prevCards.length > 0) {
+        this.cards = prevCards;
+        this.renderCards(prevCards);
+        this.setBadge(
+          prevCards.map((c) => `${c.rank}${SUIT_UNICODE[c.suit]}`).join(" "),
+          "confirmed"
+        );
+        this.ui.notesText.textContent = "Cards laid down · Preserving seat hand until Reset.";
+      } else {
+        this.cards = [];
+        this.lastCardRoi = null;
+        this.renderCards([]);
+        this.setBadge("No Cards", "idle");
+        this.ui.notesText.textContent =
+          (json as { notes?: string }).notes || "No readable card faces in Peel Zone.";
+      }
+      this.renderCanvas();
+    } catch (err) {
+      if (epochAtStart !== this.handEpoch || (err instanceof DOMException && err.name === "AbortError")) {
+        return;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      this.setBadge("AI Error", "error");
+      this.ui.notesText.textContent = `Error: ${msg}`;
+      this.callbacks.onError(this.seatId, msg);
+    } finally {
+      if (this.abortController === controller) {
+        this.abortController = null;
+        this.isIdentifying = false;
+        this.ui.identifyBtn.disabled = !this.lastFrame;
+      }
+    }
+  }
+
+  private renderCanvas(): void {
+    const frame = this.lastFrame;
+    if (!frame) return;
+    if (this.ui.canvas.width !== frame.width || this.ui.canvas.height !== frame.height) {
+      this.ui.canvas.width = frame.width;
+      this.ui.canvas.height = frame.height;
+    }
+    const imgData = this.stageCtx.createImageData(frame.width, frame.height);
+    imgData.data.set(frame.data);
+    this.stageCtx.putImageData(imgData, 0, 0);
+
+    if (this.roiNorm !== null) {
+      const [rx0, ry0, rx1, ry1] = this.roiNorm;
+      const x = rx0 * frame.width;
+      const y = ry0 * frame.height;
+      const w = (rx1 - rx0) * frame.width;
+      const h = (ry1 - ry0) * frame.height;
+      this.stageCtx.save();
+      this.stageCtx.strokeStyle = "rgba(56, 189, 248, 0.92)";
+      this.stageCtx.lineWidth = 2.5;
+      this.stageCtx.setLineDash([8, 6]);
+      this.stageCtx.strokeRect(x, y, w, h);
+      this.stageCtx.fillStyle = "rgba(56, 189, 248, 0.92)";
+      this.stageCtx.font = "600 13px Inter, system-ui, sans-serif";
+      this.stageCtx.fillText(`${this.playerName} · PEEL ZONE`, x + 8, Math.max(18, y + 18));
+      this.stageCtx.restore();
+    }
+
+    if (this.isDrawingRoi && this.dragStart && this.dragCurrent) {
+      const x = Math.min(this.dragStart.x, this.dragCurrent.x);
+      const y = Math.min(this.dragStart.y, this.dragCurrent.y);
+      const w = Math.abs(this.dragCurrent.x - this.dragStart.x);
+      const h = Math.abs(this.dragCurrent.y - this.dragStart.y);
+      this.stageCtx.save();
+      this.stageCtx.strokeStyle = "#f59e0b";
+      this.stageCtx.fillStyle = "rgba(245, 158, 11, 0.14)";
+      this.stageCtx.lineWidth = 2.5;
+      this.stageCtx.fillRect(x, y, w, h);
+      this.stageCtx.strokeRect(x, y, w, h);
+      this.stageCtx.restore();
+    }
+
+    if (this.cards.length > 0 && this.lastCardRoi) {
+      const label = this.cards.map((c) => `${c.rank}${SUIT_UNICODE[c.suit]}`).join(" ");
+      this.stageCtx.save();
+      this.stageCtx.strokeStyle = "#22c55e";
+      this.stageCtx.lineWidth = 3;
+      this.stageCtx.strokeRect(
+        this.lastCardRoi.x,
+        this.lastCardRoi.y,
+        this.lastCardRoi.w,
+        this.lastCardRoi.h
+      );
+      this.stageCtx.fillStyle = "rgba(12, 16, 23, 0.85)";
+      this.stageCtx.fillRect(this.lastCardRoi.x, Math.max(0, this.lastCardRoi.y - 24), 110, 22);
+      this.stageCtx.fillStyle = "#4ade80";
+      this.stageCtx.font = "bold 14px Inter, system-ui, sans-serif";
+      this.stageCtx.fillText(label, this.lastCardRoi.x + 6, Math.max(16, this.lastCardRoi.y - 8));
+      this.stageCtx.restore();
+    }
+  }
+}

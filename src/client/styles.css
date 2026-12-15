@@ -462,3 +462,162 @@ input[type="number"] {
 .cal-status.error {
   color: #fca5a5;
 }
+
+.inline-field {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.device-chooser-panel {
+  margin-bottom: 14px;
+}
+
+.devices-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.device-row {
+  display: grid;
+  grid-template-columns: auto minmax(160px, 1.3fr) minmax(130px, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: #101622;
+}
+
+@media (max-width: 780px) {
+  .device-row {
+    grid-template-columns: 1fr;
+  }
+}
+
+.device-toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.device-name {
+  font-size: 13px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cameras-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  gap: 14px;
+  align-items: start;
+}
+
+.empty-grid-hint {
+  padding: 36px 24px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  background: #0d121c;
+  color: var(--muted);
+  text-align: center;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.cam-tile {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cam-tile-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.cam-tile-title {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.cam-tile-title strong {
+  font-size: 14px;
+  color: var(--text);
+}
+
+.cam-tile-title span {
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cam-canvas-wrap {
+  position: relative;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #07090d;
+  border: 1px solid var(--border);
+}
+
+.cam-canvas {
+  width: 100%;
+  height: auto;
+  display: block;
+  cursor: crosshair;
+}
+
+.cam-tile-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.cam-tile-footer {
+  display: grid;
+  grid-template-columns: 116px 1fr;
+  gap: 10px;
+  align-items: center;
+}
+
+.cam-crop-thumb {
+  width: 116px;
+  height: 76px;
+  object-fit: contain;
+  background: #07090d;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.cam-tile-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.seat-mini {
+  min-width: 58px;
+  padding: 5px 8px;
+}
+
+.seat-mini .face {
+  font-size: 18px;
+}

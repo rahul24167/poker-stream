@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { CardPrediction } from "../src/cv/types.js";
 import { identifyCardsWithVlm, parseImageBase64Payload } from "../src/server/vlmClient.js";
 import { CardCornerGate, evaluateCvPredictions } from "../src/vlm/cardGate.js";
+import { assessBrowserCropQuality } from "../src/vlm/frameQuality.js";
 import { PeelMotionDetector, computeRoiRect } from "../src/vlm/motion.js";
 import { parseAndNormalizeVlmResponse } from "../src/vlm/types.js";
 
@@ -425,5 +426,26 @@ describe("VLM Provider Adapters", () => {
     ).rejects.toThrow(/client closed|aborted/);
 
     expect(seenAborted).toBe(true);
+  });
+
+  it("scores browser frame quality and rejects flat blurred crops", () => {
+    const flat = makeSolidFrame(120, 80, 128);
+    const qFlat = assessBrowserCropQuality(flat);
+    expect(qFlat.passed).toBe(false);
+    expect(qFlat.rejectReason).toMatch(/blurred/);
+
+    const sharp = makeSolidFrame(120, 80, 35, { x0: 20, y0: 15, x1: 100, y1: 65, luma: 235 });
+    // Paint high-contrast crisp ink edges inside the white card patch
+    for (let y = 25; y < 50; y++) {
+      for (let x = 35; x < 42; x++) {
+        const p = (y * sharp.width + x) * 4;
+        sharp.data[p] = 15;
+        sharp.data[p + 1] = 15;
+        sharp.data[p + 2] = 15;
+      }
+    }
+    const qSharp = assessBrowserCropQuality(sharp);
+    expect(qSharp.passed).toBe(true);
+    expect(qSharp.sharpness).toBeGreaterThan(20);
   });
 });

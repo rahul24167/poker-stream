@@ -196,5 +196,29 @@ describe("Express V0 API", () => {
     expect(multiState.body.displayed.seats[0].cards).toHaveLength(2);
     expect(multiState.body.displayed.seats[1].seatId).toBe("seat_04");
     expect(multiState.body.displayed.seats[1].cards).toHaveLength(2);
+
+    // Separate table room IDs keep overlays completely isolated between web visitors
+    await request(app)
+      .post("/api/overlay/seats")
+      .send({
+        tableId: "room_alice",
+        seats: [{ seatId: "seat_01", playerName: "Alice", connected: true }],
+      });
+    await request(app)
+      .post("/api/recognition/events")
+      .send({
+        event_id: "evt_alice",
+        table_id: "room_alice",
+        seat_id: "seat_01",
+        playerName: "Alice",
+        image: "data:image/jpeg;base64,/9j/4AAQ",
+        publishToOverlay: true,
+      });
+
+    const aliceState = await request(app).get("/api/overlay/state?table=room_alice");
+    expect(aliceState.body.displayed.seats).toHaveLength(1);
+    expect(aliceState.body.displayed.seats[0].playerName).toBe("Alice");
+    const bobState = await request(app).get("/api/overlay/state?table=room_bob");
+    expect(bobState.body.displayed.seats).toEqual([]);
   });
 });

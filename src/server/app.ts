@@ -48,10 +48,27 @@ export function createApp(options: AppOptions = {}): Express {
   const store = new DiskTemplateStore(templatesRoot);
   const library = new TemplateLibrary(cfg.recognizer, store.loadPayload());
   const recognizer = new CardRecognizer(cfg.recognizer, library, cfg.detector);
-  const overlayHub = options.overlayHub ?? new OverlayHub();
+  const primaryOverlayHub = options.overlayHub ?? new OverlayHub();
+  const tableHubs = new Map<string, OverlayHub>([["default", primaryOverlayHub]]);
+  const normalizeTableId = (raw: unknown): string => {
+    if (typeof raw !== "string") return "default";
+    const cleaned = raw.trim().replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
+    if (!cleaned || cleaned === "table_01") return "default";
+    return cleaned;
+  };
+  const getOverlayHub = (rawTableId?: unknown): OverlayHub => {
+    const key = normalizeTableId(rawTableId);
+    let hub = tableHubs.get(key);
+    if (!hub) {
+      hub = new OverlayHub();
+      tableHubs.set(key, hub);
+    }
+    return hub;
+  };
   const recentRecognitionEvents: Array<Record<string, unknown>> = [];
 
   const app = express();
+  app.set("trust proxy", 1);
   app.use(express.json({ limit: "15mb" }));
 
   app.get("/api/health", (_req, res) => {
@@ -82,8 +99,17 @@ export function createApp(options: AppOptions = {}): Express {
     res.on("close", onClose);
 
     try {
-      const { imageBase64, provider, model, baseUrl, apiKey, maxCards, hint, publishToOverlay } =
-        req.body ?? {};
+      const {
+        imageBase64,
+        provider,
+        model,
+        baseUrl,
+        apiKey,
+        maxCards,
+        hint,
+        publishToOverlay,
+        tableId,
+      } = req.body ?? {};
       if (typeof imageBase64 !== "string" || imageBase64.trim().length === 0) {
         res.status(400).json({ error: "Expected { imageBase64 } in request body" });
         return;
@@ -108,10 +134,11 @@ export function createApp(options: AppOptions = {}): Express {
       );
 
       if (publishToOverlay === true) {
+        const hub = getOverlayHub(tableId ?? req.query.table);
         if (result.cards.length > 0) {
-          overlayHub.publishCards(result.cards);
+          hub.publishCards(result.cards);
         } else {
-          overlayHub.resetHand();
+          hub.resetHand();
         }
       }
 
@@ -126,8 +153,13 @@ export function createApp(options: AppOptions = {}): Express {
     }
   });
 
-  app.get("/api/recognition/events", (_req, res) => {
-    res.json(recentRecognitionEvents);
+  app.get("/api/recognition/events", (req, res) => {
+    const filterTable = typeof req.query.table === "string" ? req.query.table.trim() : "";
+    if (!filterTable) {
+      res.json(recentRecognitionEvents);
+      return;
+    }
+    res.json(recentRecognitionEvents.filter((evt) => evt.table_id === filterTable));
   });
 
   app.post("/api/recognition/events", async (req, res) => {
@@ -198,7 +230,8 @@ export function createApp(options: AppOptions = {}): Express {
           : resolvedSeatId;
 
       if (publishToOverlay === true && result.cards.length > 0) {
-        overlayHub.publishSeatCards({
+        const hub = getOverlayHub(table_id ?? req.query.table);
+        hub.publishSeatCards({
           seatId: resolvedSeatId,
           cameraId: resolvedCameraId,
           playerName: resolvedPlayerName,
@@ -235,36 +268,37 @@ export function createApp(options: AppOptions = {}): Express {
     }
   });
 
-  app.get("/api/overlay/state", (_req, res) => {
-    res.json(overlayHub.getSnapshot());
+  app.get("/api/overlay/state", (req, res) => {
+    res.json(getOverlayHub(req.query.table).getSnapshot());
   });
 
   app.get("/api/overlay/stream", (req, res) => {
     const role = req.query.role === "control" ? "control" : "obs";
-    const detach = overlayHub.addSseClient(res, role);
+    const detach = getOverlayHub(req.query.table).addSseClient(res, role);
     req.on("close", detach);
   });
 
   app.post("/api/overlay/publish", (req, res) => {
-    const { cards, immediate, seatId, cameraId, playerName } = req.body ?? {};
+    const { cards, immediate, seatId, cameraId, playerName, tableId } = req.body ?? {};
     if (!Array.isArray(cards)) {
       res.status(400).json({ error: "Expected { cards: [...] } in request body" });
       return;
     }
+    const hub = getOverlayHub(tableId ?? req.query.table);
     const sanitized = sanitizeOverlayCards(cards);
     const hasSeat = typeof seatId === "string" && seatId.trim().length > 0;
     const snapshot =
       sanitized.length > 0
         ? hasSeat
-          ? overlayHub.publishSeatCards({
+          ? hub.publishSeatCards({
               seatId: seatId.trim(),
               cameraId: typeof cameraId === "string" ? cameraId.trim() : undefined,
               playerName: typeof playerName === "string" ? playerName.trim() : undefined,
               cards: sanitized,
               immediate: Boolean(immediate),
             })
-          : overlayHub.publishCards(sanitized, Boolean(immediate))
-        : overlayHub.resetHand(Boolean(immediate), hasSeat ? seatId.trim() : undefined);
+          : hub.publishCards(sanitized, Boolean(immediate))
+        : hub.resetHand(Boolean(immediate), hasSeat ? seatId.trim() : undefined);
     res.json(snapshot);
   });
 
@@ -274,6 +308,7 @@ export function createApp(options: AppOptions = {}): Express {
       res.status(400).json({ error: "Expected { seats: [...] } in request body" });
       return;
     }
+    const hub = getOverlayHub(req.body?.tableId ?? req.query.table);
     const normalized = rawSeats
       .filter((s: unknown): s is Record<string, unknown> => Boolean(s && typeof s === "object"))
       .map((s) => ({
@@ -289,13 +324,14 @@ export function createApp(options: AppOptions = {}): Express {
         connected: Boolean(s.connected ?? s.camera_connected),
       }))
       .filter((s) => s.seatId.length > 0);
-    res.json(overlayHub.syncConnectedSeats(normalized));
+    res.json(hub.syncConnectedSeats(normalized));
   });
 
   app.post("/api/overlay/reset", (req, res) => {
-    const { immediate, seatId } = req.body ?? {};
+    const { immediate, seatId, tableId } = req.body ?? {};
+    const hub = getOverlayHub(tableId ?? req.query.table);
     res.json(
-      overlayHub.resetHand(
+      hub.resetHand(
         Boolean(immediate),
         typeof seatId === "string" && seatId.trim() ? seatId.trim() : undefined
       )
@@ -307,7 +343,8 @@ export function createApp(options: AppOptions = {}): Express {
       res.status(400).json({ error: "Expected JSON config object" });
       return;
     }
-    res.json(overlayHub.updateConfig(req.body));
+    const hub = getOverlayHub(req.body?.tableId ?? req.query.table);
+    res.json(hub.updateConfig(req.body));
   });
 
   app.get("/api/templates", (_req, res) => {

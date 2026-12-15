@@ -59,6 +59,7 @@ function parseDemoCards(demoParam: string | null): OverlayCard[] | null {
 }
 
 const params = new URLSearchParams(window.location.search);
+const tableParam = params.get("table")?.trim() || "";
 const posParam = params.get("pos") as OverlayPosition | null;
 const nameParam = params.has("name") ? params.get("name") : null;
 const scaleParam = params.has("scale") ? Number(params.get("scale")) : null;
@@ -221,8 +222,21 @@ function renderOverlay(state: OverlayPublicState): void {
   seatsRow.appendChild(buildSeatPill(cfg.playerName, cards, cfg, animateReveal, cards.length === 0));
 }
 
+function buildTableQuery(extra?: string): string {
+  const sp = new URLSearchParams();
+  if (extra) {
+    const [k, v] = extra.split("=");
+    if (k && v) sp.set(k, v);
+  }
+  if (tableParam) {
+    sp.set("table", tableParam);
+  }
+  const qs = sp.toString();
+  return qs ? `?${qs}` : "";
+}
+
 function connectOverlayStream(): void {
-  const es = new EventSource("/api/overlay/stream");
+  const es = new EventSource(`/api/overlay/stream${buildTableQuery()}`);
   es.addEventListener("state", (ev) => {
     try {
       const snap = JSON.parse((ev as MessageEvent<string>).data) as OverlayControlSnapshot;
@@ -260,7 +274,7 @@ async function boot(): Promise<void> {
   }
 
   try {
-    const res = await fetch("/api/overlay/state");
+    const res = await fetch(`/api/overlay/state${buildTableQuery()}`);
     if (res.ok) {
       const snap = (await res.json()) as OverlayControlSnapshot;
       renderOverlay(snap.displayed);
