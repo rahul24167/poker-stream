@@ -5,3 +5,7 @@ templates/deck/
 .DS_Store
 .env
 .env.*
+capture-service/.venv/
+capture-service/captures/
+capture-service/**/__pycache__/
+.pytest_cache/

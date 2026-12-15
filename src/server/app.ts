@@ -1,14 +1,36 @@
 import fs from "node:fs";
 import path from "node:path";
-import express, { type Express } from "express";
+import express, { type Express, type Response } from "express";
 import { createDefaultConfig } from "../cv/config.js";
 import { analyzeFrame } from "../cv/pipeline.js";
 import { CardRecognizer } from "../cv/recognizer.js";
 import { TemplateLibrary } from "../cv/templates.js";
+import type { Suit } from "../cv/types.js";
 import { decodeImageBuffer } from "./imageIo.js";
 import { OverlayHub, sanitizeOverlayCards } from "./overlayHub.js";
 import { DiskTemplateStore } from "./templateStore.js";
 import { getVlmConfigSummary, identifyCardsWithVlm, type VlmClientOptions } from "./vlmClient.js";
+
+const SUIT_SHORT_CODE: Record<Suit, string> = {
+  spades: "S",
+  hearts: "H",
+  diamonds: "D",
+  clubs: "C",
+};
+
+function sendVlmError(res: Response, err: unknown, fallback: string): void {
+  const message = err instanceof Error ? err.message : fallback;
+  const isTimeout =
+    (err instanceof Error && err.name === "TimeoutError") ||
+    message.toLowerCase().includes("timed out");
+  const isUpstream =
+    message.includes("API HTTP") ||
+    message.includes("returned empty") ||
+    message.includes("invalid JSON") ||
+    message.includes("fetch") ||
+    message.includes("ECONNREFUSED");
+  res.status(isTimeout ? 504 : isUpstream ? 502 : 400).json({ error: message });
+}
 
 export interface AppOptions {
   templatesRoot?: string;
@@ -27,6 +49,7 @@ export function createApp(options: AppOptions = {}): Express {
   const library = new TemplateLibrary(cfg.recognizer, store.loadPayload());
   const recognizer = new CardRecognizer(cfg.recognizer, library, cfg.detector);
   const overlayHub = options.overlayHub ?? new OverlayHub();
+  const recentRecognitionEvents: Array<Record<string, unknown>> = [];
 
   const app = express();
   app.use(express.json({ limit: "15mb" }));
@@ -97,17 +120,107 @@ export function createApp(options: AppOptions = {}): Express {
       if (res.writableEnded || controller.signal.aborted) {
         return;
       }
-      const message = err instanceof Error ? err.message : "VLM identification failed";
-      const isTimeout =
-        (err instanceof Error && err.name === "TimeoutError") ||
-        message.toLowerCase().includes("timed out");
-      const isUpstream =
-        message.includes("API HTTP") ||
-        message.includes("returned empty") ||
-        message.includes("invalid JSON") ||
-        message.includes("fetch") ||
-        message.includes("ECONNREFUSED");
-      res.status(isTimeout ? 504 : isUpstream ? 502 : 400).json({ error: message });
+      sendVlmError(res, err, "VLM identification failed");
+    } finally {
+      res.off("close", onClose);
+    }
+  });
+
+  app.get("/api/recognition/events", (_req, res) => {
+    res.json(recentRecognitionEvents);
+  });
+
+  app.post("/api/recognition/events", async (req, res) => {
+    const controller = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) {
+        controller.abort();
+      }
+    };
+    res.on("close", onClose);
+
+    try {
+      const {
+        event_id,
+        table_id,
+        seat_id,
+        camera_id,
+        timestamp,
+        image,
+        provider,
+        model,
+        baseUrl,
+        apiKey,
+        maxCards,
+        playerName,
+        publishToOverlay,
+      } = req.body ?? {};
+
+      if (typeof image !== "string" || image.trim().length === 0) {
+        res.status(400).json({ error: "Expected { event_id, image } in request body" });
+        return;
+      }
+
+      const eventId =
+        typeof event_id === "string" && event_id.trim() ? event_id.trim() : `evt_${Date.now()}`;
+
+      const result = await identifyCardsWithVlm(
+        {
+          imageBase64: image,
+          provider,
+          model,
+          baseUrl,
+          apiKey,
+          maxCards: typeof maxCards === "number" ? maxCards : 2,
+        },
+        {
+          ...options.vlmOptions,
+          signal: options.vlmOptions?.signal
+            ? AbortSignal.any([options.vlmOptions.signal, controller.signal])
+            : controller.signal,
+        }
+      );
+
+      const formattedCards = result.cards.map((c) => `${c.rank}${SUIT_SHORT_CODE[c.suit]}`);
+      const cardString = formattedCards.length > 0 ? formattedCards.join(" ") : null;
+      const topConfidence =
+        result.cards.length > 0
+          ? Number(Math.max(...result.cards.map((c) => c.confidence)).toFixed(4))
+          : 0;
+
+      if (publishToOverlay === true && result.cards.length > 0) {
+        if (typeof playerName === "string" && playerName.trim()) {
+          overlayHub.updateConfig({ playerName: playerName.trim() });
+        } else if (typeof seat_id === "string" && seat_id.trim()) {
+          overlayHub.updateConfig({ playerName: seat_id.trim() });
+        }
+        overlayHub.publishCards(result.cards);
+      }
+
+      const record = {
+        event_id: eventId,
+        table_id: typeof table_id === "string" ? table_id : "table_01",
+        seat_id: typeof seat_id === "string" ? seat_id : "seat_01",
+        camera_id: typeof camera_id === "string" ? camera_id : "camera_01",
+        timestamp: typeof timestamp === "string" ? timestamp : new Date().toISOString(),
+        status: result.cards.length > 0 ? "success" : "no_cards",
+        card: cardString,
+        cards: result.cards,
+        confidence: topConfidence,
+        notes: result.notes,
+        durationMs: result.durationMs,
+      };
+      recentRecognitionEvents.unshift(record);
+      if (recentRecognitionEvents.length > 100) {
+        recentRecognitionEvents.length = 100;
+      }
+
+      res.json(record);
+    } catch (err) {
+      if (res.writableEnded || controller.signal.aborted) {
+        return;
+      }
+      sendVlmError(res, err, "Recognition event processing failed");
     } finally {
       res.off("close", onClose);
     }

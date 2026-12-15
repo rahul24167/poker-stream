@@ -1,0 +1,28 @@
+{
+  "seats": [
+    {
+      "table_id": "table_01",
+      "seat_id": "seat_01",
+      "camera_id": "camera_01",
+      "player_name": "Seat 1 (Hero)",
+      "device": "/dev/v4l/by-path/pci-0000:05:00.4-usb-0:2:1.0-video-index0",
+      "width": 1280,
+      "height": 720,
+      "fps": 30,
+      "autofocus": false,
+      "roi_norm": [0.15, 0.35, 0.85, 0.98]
+    },
+    {
+      "table_id": "table_01",
+      "seat_id": "seat_02",
+      "camera_id": "camera_02",
+      "player_name": "Seat 2",
+      "device": "/dev/v4l/by-path/pci-0000:05:00.3-usb-0:2:1.0-video-index0",
+      "width": 1280,
+      "height": 720,
+      "fps": 30,
+      "autofocus": false,
+      "roi_norm": [0.15, 0.35, 0.85, 0.98]
+    }
+  ]
+}

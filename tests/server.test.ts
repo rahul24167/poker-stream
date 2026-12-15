@@ -137,5 +137,31 @@ describe("Express V0 API", () => {
     expect(idRes.body.ok).toBe(true);
     expect(idRes.body.cards).toHaveLength(2);
     expect(idRes.body.cards[0]).toMatchObject({ rank: "A", suit: "spades" });
+
+    const evtRes = await request(app)
+      .post("/api/recognition/events")
+      .send({
+        event_id: "evt_001",
+        table_id: "table_01",
+        seat_id: "seat_03",
+        camera_id: "camera_01",
+        timestamp: "2026-12-15T22:30:00Z",
+        image: "data:image/jpeg;base64,/9j/4AAQ",
+        publishToOverlay: true,
+      });
+    expect(evtRes.status).toBe(200);
+    expect(evtRes.body).toMatchObject({
+      event_id: "evt_001",
+      table_id: "table_01",
+      seat_id: "seat_03",
+      camera_id: "camera_01",
+      status: "success",
+      card: "AS KH",
+      confidence: 0.96,
+    });
+
+    const overlayState = await request(app).get("/api/overlay/state");
+    expect(overlayState.body.displayed.config.playerName).toBe("seat_03");
+    expect(overlayState.body.displayed.cards).toHaveLength(2);
   });
 });
