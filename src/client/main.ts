@@ -612,12 +612,38 @@ async function populateCameras(): Promise<void> {
   if (!navigator.mediaDevices?.enumerateDevices) return;
   const devices = await navigator.mediaDevices.enumerateDevices();
   const videos = devices.filter((d) => d.kind === "videoinput");
-  const prev = cameraSelect.value;
+  const activeDeviceId = activeStream?.getVideoTracks()[0]?.getSettings().deviceId ?? "";
+  const prev = activeDeviceId || cameraSelect.value;
+
+  const labelCounts = new Map<string, number>();
+  for (const dev of videos) {
+    if (dev.label) {
+      labelCounts.set(dev.label, (labelCounts.get(dev.label) ?? 0) + 1);
+    }
+  }
+  const seenLabels = new Map<string, number>();
+
   cameraSelect.innerHTML = "";
+  if (videos.length === 1 && !videos[0].label && !videos[0].deviceId) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "Click Start Camera to Allow & List Cameras";
+    cameraSelect.appendChild(opt);
+    return;
+  }
+
   videos.forEach((dev, idx) => {
     const opt = document.createElement("option");
     opt.value = dev.deviceId;
-    opt.textContent = dev.label || `Camera #${idx}`;
+    if (!dev.label) {
+      opt.textContent = `Camera #${idx + 1}`;
+    } else if ((labelCounts.get(dev.label) ?? 0) > 1) {
+      const n = (seenLabels.get(dev.label) ?? 0) + 1;
+      seenLabels.set(dev.label, n);
+      opt.textContent = `${dev.label} (#${n})`;
+    } else {
+      opt.textContent = dev.label;
+    }
     cameraSelect.appendChild(opt);
   });
   if (prev && videos.some((v) => v.deviceId === prev)) {
@@ -701,6 +727,15 @@ toggleCameraBtn.addEventListener("click", async () => {
     } catch (err) {
       alert(`Could not open webcam: ${err instanceof Error ? err.message : String(err)}`);
     }
+  }
+});
+
+cameraSelect.addEventListener("change", async () => {
+  if (!activeStream) return;
+  try {
+    await startCamera();
+  } catch (err) {
+    alert(`Could not switch webcam: ${err instanceof Error ? err.message : String(err)}`);
   }
 });
 
@@ -934,5 +969,8 @@ void (async () => {
   });
 
   syncProviderInputs();
+  navigator.mediaDevices?.addEventListener?.("devicechange", () => {
+    void populateCameras();
+  });
   await populateCameras();
 })();
