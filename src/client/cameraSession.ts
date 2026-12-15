@@ -9,16 +9,19 @@ import {
   computeRoiRect,
   type MotionStepResult,
 } from "../vlm/motion.js";
-import type { VlmCardResult, VlmIdentifyResponse, VlmProvider } from "../vlm/types.js";
+import type { VlmCardResult, VlmProvider } from "../vlm/types.js";
+import { dispatchRecognitionRequest, type LlmRouteMode } from "./directRecognition.js";
 
 export type MotionSensitivity = "sensitive" | "balanced" | "strict";
 
 export interface RecognitionPayloadConfig {
   tableId: string;
   provider: VlmProvider;
-  model?: string;
-  baseUrl?: string;
+  model: string;
+  baseUrl: string;
   apiKey?: string;
+  hasServerKey: boolean;
+  routeMode: LlmRouteMode;
   autoSendObs: boolean;
   autoSettle: boolean;
   cardGate: boolean;
@@ -576,39 +579,24 @@ export class BrowserCameraSession {
     this.ui.notesText.textContent = `Sending crop (${reason}) to ${cfg.provider}...`;
 
     try {
-      const eventId = `evt_${Date.now()}_${this.seatId}`;
-      const res = await fetch("/api/recognition/events", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
+      const result = await dispatchRecognitionRequest({
+        imageDataUrl: captured.base64,
+        tableId: cfg.tableId,
+        seatId: this.seatId,
+        cameraId: this.cameraId,
+        playerName: this.playerName,
+        provider: cfg.provider,
+        model: cfg.model,
+        baseUrl: cfg.baseUrl,
+        apiKey: cfg.apiKey,
+        hasServerKey: cfg.hasServerKey,
+        routeMode: cfg.routeMode,
+        publishToOverlay: cfg.autoSendObs,
         signal: controller.signal,
-        body: JSON.stringify({
-          event_id: eventId,
-          table_id: cfg.tableId,
-          seat_id: this.seatId,
-          camera_id: this.cameraId,
-          playerName: this.playerName,
-          timestamp: new Date().toISOString(),
-          image: captured.base64,
-          provider: cfg.provider,
-          model: cfg.model,
-          baseUrl: cfg.baseUrl,
-          apiKey: cfg.apiKey,
-          maxCards: 2,
-          publishToOverlay: cfg.autoSendObs,
-        }),
       });
-
-      const json = (await res.json()) as
-        | { cards?: VlmCardResult[]; notes?: string; durationMs?: number; error?: string }
-        | { error?: string };
       if (epochAtStart !== this.handEpoch) return;
-      if (!res.ok) {
-        throw new Error(json.error || `HTTP ${res.status}`);
-      }
 
-      const nextCards = Array.isArray((json as VlmIdentifyResponse).cards)
-        ? (json as VlmIdentifyResponse).cards
-        : [];
+      const nextCards = result.cards;
       if (nextCards.length > 0) {
         this.cards = nextCards;
         this.lastCardRoi = captured.roi;
@@ -617,13 +605,8 @@ export class BrowserCameraSession {
           nextCards.map((c) => `${c.rank}${SUIT_UNICODE[c.suit]}`).join(" "),
           "confirmed"
         );
-        this.ui.notesText.textContent =
-          (json as { notes?: string }).notes || `Identified (${reason}).`;
-        this.callbacks.onResult(
-          this.seatId,
-          nextCards,
-          (json as { durationMs?: number }).durationMs
-        );
+        this.ui.notesText.textContent = result.notes || `Identified (${reason}, ${result.via}).`;
+        this.callbacks.onResult(this.seatId, nextCards, result.durationMs);
       } else if (reason !== "manual" && prevCards.length > 0) {
         this.cards = prevCards;
         this.renderCards(prevCards);
@@ -638,7 +621,7 @@ export class BrowserCameraSession {
         this.renderCards([]);
         this.setBadge("No Cards", "idle");
         this.ui.notesText.textContent =
-          (json as { notes?: string }).notes || "No readable card faces in Peel Zone.";
+          result.notes || "No readable card faces in Peel Zone.";
       }
       this.renderCanvas();
     } catch (err) {

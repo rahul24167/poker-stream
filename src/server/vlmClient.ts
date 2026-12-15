@@ -1,35 +1,26 @@
 import {
-  parseAndNormalizeVlmResponse,
-  type VlmCardResult,
-  type VlmConfigSummary,
-  type VlmIdentifyRequest,
-  type VlmIdentifyResponse,
-  type VlmProvider,
+  DEFAULT_CLOUD_TIMEOUT_MS,
+  DEFAULT_LOCAL_TIMEOUT_MS,
+  executeDirectVlmIdentify,
+  isLocalEndpoint,
+  parseImageBase64Payload,
+  trimTrailingSlashes,
+  type FetchLike,
+} from "../vlm/clientCore.js";
+import type {
+  VlmConfigSummary,
+  VlmIdentifyRequest,
+  VlmIdentifyResponse,
+  VlmProvider,
 } from "../vlm/types.js";
 
-export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
+export { parseImageBase64Payload, type FetchLike };
 
 export interface VlmClientOptions {
   fetchFn?: FetchLike;
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
   signal?: AbortSignal;
-}
-
-const DEFAULT_CLOUD_TIMEOUT_MS = 30_000;
-const DEFAULT_LOCAL_TIMEOUT_MS = 180_000;
-
-function trimTrailingSlashes(url: string): string {
-  return url.replace(/\/+$/, "");
-}
-
-function isLocalEndpoint(url: string): boolean {
-  try {
-    const host = new URL(url).hostname.toLowerCase();
-    return host === "localhost" || host === "127.0.0.1" || host === "0.0.0.0" || host === "::1";
-  } catch {
-    return false;
-  }
 }
 
 export function getVlmConfigSummary(env: NodeJS.ProcessEnv = process.env): VlmConfigSummary {
@@ -76,351 +67,11 @@ export function getVlmConfigSummary(env: NodeJS.ProcessEnv = process.env): VlmCo
   };
 }
 
-export function parseImageBase64Payload(imageBase64: string): {
-  mimeType: string;
-  base64: string;
-} {
-  const dataUrlMatch = imageBase64.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s);
-  if (dataUrlMatch) {
-    return {
-      mimeType: dataUrlMatch[1].toLowerCase(),
-      base64: dataUrlMatch[2].replace(/\s+/g, ""),
-    };
-  }
-
-  const clean = imageBase64.replace(/\s+/g, "");
-  const header = Buffer.from(clean.slice(0, 24), "base64");
-  let mimeType = "image/jpeg";
-  if (header.length >= 4 && header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4e) {
-    mimeType = "image/png";
-  } else if (
-    header.length >= 12 &&
-    header.subarray(0, 4).toString("ascii") === "RIFF" &&
-    header.subarray(8, 12).toString("ascii") === "WEBP"
-  ) {
-    mimeType = "image/webp";
-  }
-  return { mimeType, base64: clean };
-}
-
-function buildPokerPrompt(maxCards: number, hint?: string): string {
-  const lines = [
-    `Inspect this poker peel-zone crop and identify up to ${maxCards} playing cards ONLY if a printed card corner (rank and suit) is clearly legible.`,
-    '1. In "notes": briefly describe what is actually visible (e.g. blank surface, wall, hand/backs only, or each legible card corner from left to right with ink color, rank, and suit).',
-    '2. Set "readableCardFaces" to true ONLY if a playing-card rank character AND suit symbol are unmistakably visible; false otherwise (never guess cards from blurry objects, walls, or card edges).',
-    '3. Populate "cards" from left to right matching only clearly legible cards in "notes":',
-    '- If "readableCardFaces" is false, "cards" MUST be [].',
-    "- clubs = black three-lobed clover; spades = black pointed leaf with stem; diamonds = red diamond polygon; hearts = red heart with rounded top lobes.",
-    "- Distinguish carefully between similar ranks (e.g. ten vs single digit, face cards J/Q/K, curved digits, six vs nine).",
-    "- confidence must be between 0.0 and 1.0.",
-    "- boxNorm (optional): [x0, y0, x1, y1] normalized 0.0..1.0 around each card corner, or null.",
-  ];
-  if (hint?.trim()) {
-    lines.push(`Additional context: ${hint.trim()}`);
-  }
-  lines.push("Return ONLY valid JSON matching the schema.");
-  return lines.join("\n");
-}
-
-const GEMINI_RESPONSE_SCHEMA = {
-  type: "OBJECT",
-  properties: {
-    notes: { type: "STRING" },
-    readableCardFaces: { type: "BOOLEAN" },
-    cards: {
-      type: "ARRAY",
-      items: {
-        type: "OBJECT",
-        properties: {
-          rank: {
-            type: "STRING",
-            enum: ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"],
-          },
-          suit: {
-            type: "STRING",
-            enum: ["spades", "hearts", "diamonds", "clubs"],
-          },
-          confidence: { type: "NUMBER" },
-          boxNorm: {
-            type: "ARRAY",
-            items: { type: "NUMBER" },
-            nullable: true,
-          },
-        },
-        required: ["rank", "suit", "confidence"],
-      },
-    },
-  },
-  required: ["notes", "readableCardFaces", "cards"],
-};
-
-const STANDARD_JSON_SCHEMA = {
-  type: "object",
-  properties: {
-    notes: { type: "string" },
-    readableCardFaces: { type: "boolean" },
-    cards: {
-      type: "array",
-      items: {
-        type: "object",
-        properties: {
-          rank: {
-            type: "string",
-            enum: ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"],
-          },
-          suit: {
-            type: "string",
-            enum: ["spades", "hearts", "diamonds", "clubs"],
-          },
-          confidence: { type: "number" },
-          boxNorm: {
-            type: ["array", "null"],
-            items: { type: "number" },
-          },
-        },
-        required: ["rank", "suit", "confidence"],
-      },
-    },
-  },
-  required: ["notes", "readableCardFaces", "cards"],
-  additionalProperties: false,
-};
-
-async function readErrorBody(res: Response): Promise<string> {
-  try {
-    const txt = (await res.text()).trim();
-    return txt.slice(0, 320);
-  } catch {
-    return "";
-  }
-}
-
-function buildAbortSignal(timeoutMs: number, externalSignal?: AbortSignal): AbortSignal {
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
-  return externalSignal ? AbortSignal.any([timeoutSignal, externalSignal]) : timeoutSignal;
-}
-
-async function callGemini(
-  fetchFn: FetchLike,
-  baseUrl: string,
-  model: string,
-  apiKey: string,
-  prompt: string,
-  mimeType: string,
-  base64: string,
-  signal: AbortSignal
-): Promise<string> {
-  const cleanBase = trimTrailingSlashes(baseUrl).replace(/\/v1beta$/, "");
-  const endpoint = `${cleanBase}/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-
-  const res = await fetchFn(endpoint, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-goog-api-key": apiKey,
-    },
-    signal,
-    body: JSON.stringify({
-      contents: [
-        {
-          parts: [
-            { text: prompt },
-            {
-              inline_data: {
-                mime_type: mimeType,
-                data: base64,
-              },
-            },
-          ],
-        },
-      ],
-      generationConfig: {
-        temperature: 0,
-        responseMimeType: "application/json",
-        responseJsonSchema: GEMINI_RESPONSE_SCHEMA,
-      },
-    }),
-  });
-
-  if (!res.ok) {
-    const detail = await readErrorBody(res);
-    throw new Error(`Gemini API HTTP ${res.status}${detail ? `: ${detail}` : ""}`);
-  }
-
-  const data = (await res.json()) as {
-    candidates?: Array<{
-      finishReason?: string;
-      content?: { parts?: Array<{ text?: string }> };
-    }>;
-  };
-  const candidate = data.candidates?.[0];
-  const text = (candidate?.content?.parts ?? [])
-    .map((p) => p.text ?? "")
-    .join("")
-    .trim();
-
-  if (!text) {
-    throw new Error(
-      `Gemini returned empty response (finishReason=${candidate?.finishReason ?? "unknown"})`
-    );
-  }
-  return text;
-}
-
-async function callOllama(
-  fetchFn: FetchLike,
-  baseUrl: string,
-  model: string,
-  prompt: string,
-  base64: string,
-  signal: AbortSignal
-): Promise<string> {
-  const endpoint = `${trimTrailingSlashes(baseUrl)}/api/chat`;
-
-  const send = (format: unknown) =>
-    fetchFn(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      signal,
-      body: JSON.stringify({
-        model,
-        stream: false,
-        keep_alive: "30m",
-        format,
-        options: { temperature: 0, num_ctx: 2048, num_predict: 160 },
-        messages: [
-          {
-            role: "user",
-            content: prompt,
-            images: [base64],
-          },
-        ],
-      }),
-    });
-
-  let res = await send(STANDARD_JSON_SCHEMA);
-  if (res.status === 400) {
-    // Older Ollama builds may only support format: "json"
-    res = await send("json");
-  }
-
-  if (!res.ok) {
-    const detail = await readErrorBody(res);
-    throw new Error(`Ollama API HTTP ${res.status}${detail ? `: ${detail}` : ""}`);
-  }
-
-  const data = (await res.json()) as { message?: { content?: string } };
-  const text = data.message?.content?.trim() ?? "";
-  if (!text) {
-    throw new Error("Ollama returned empty message content");
-  }
-  return text;
-}
-
-async function callOpenAiCompatible(
-  fetchFn: FetchLike,
-  baseUrl: string,
-  model: string,
-  apiKey: string,
-  prompt: string,
-  mimeType: string,
-  base64: string,
-  signal: AbortSignal
-): Promise<string> {
-  const cleanBase = trimTrailingSlashes(baseUrl);
-  const endpoint = cleanBase.endsWith("/chat/completions")
-    ? cleanBase
-    : `${cleanBase}/chat/completions`;
-
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-  };
-  if (apiKey) {
-    headers.Authorization = `Bearer ${apiKey}`;
-  }
-
-  const buildBody = (withSchema: boolean) => {
-    const body: Record<string, unknown> = {
-      model,
-      temperature: 0,
-      max_tokens: 450,
-      messages: [
-        {
-          role: "user",
-          content: [
-            { type: "text", text: prompt },
-            {
-              type: "image_url",
-              image_url: {
-                url: `data:${mimeType};base64,${base64}`,
-                detail: "high",
-              },
-            },
-          ],
-        },
-      ],
-    };
-    if (withSchema) {
-      body.response_format = {
-        type: "json_schema",
-        json_schema: {
-          name: "poker_cards",
-          strict: false,
-          schema: STANDARD_JSON_SCHEMA,
-        },
-      };
-    }
-    return JSON.stringify(body);
-  };
-
-  let res = await fetchFn(endpoint, {
-    method: "POST",
-    headers,
-    signal,
-    body: buildBody(true),
-  });
-
-  if (res.status === 400 || res.status === 422) {
-    // Fallback for local OpenAI-compatible servers that reject json_schema
-    res = await fetchFn(endpoint, {
-      method: "POST",
-      headers,
-      signal,
-      body: buildBody(false),
-    });
-  }
-
-  if (!res.ok) {
-    const detail = await readErrorBody(res);
-    throw new Error(`OpenAI-compatible API HTTP ${res.status}${detail ? `: ${detail}` : ""}`);
-  }
-
-  const data = (await res.json()) as {
-    choices?: Array<{ message?: { content?: string | Array<{ text?: string }> } }>;
-  };
-  const content = data.choices?.[0]?.message?.content;
-  const text =
-    typeof content === "string"
-      ? content.trim()
-      : Array.isArray(content)
-        ? content
-            .map((part) => part.text ?? "")
-            .join("")
-            .trim()
-        : "";
-
-  if (!text) {
-    throw new Error("OpenAI-compatible endpoint returned empty message content");
-  }
-  return text;
-}
-
 export async function identifyCardsWithVlm(
   req: VlmIdentifyRequest,
   opts: VlmClientOptions = {}
 ): Promise<VlmIdentifyResponse> {
   const env = opts.env ?? process.env;
-  const fetchFn = opts.fetchFn ?? globalThis.fetch;
   const summary = getVlmConfigSummary(env);
 
   const provider: VlmProvider = req.provider ?? summary.defaultProvider;
@@ -438,61 +89,26 @@ export async function identifyCardsWithVlm(
       : DEFAULT_CLOUD_TIMEOUT_MS;
   const timeoutMs =
     opts.timeoutMs ?? (Number.isFinite(envTimeout) && envTimeout > 0 ? envTimeout : defaultTimeout);
-  const maxCards = Math.max(1, Math.min(7, req.maxCards ?? 2));
-  const { mimeType, base64 } = parseImageBase64Payload(req.imageBase64);
-
-  if (!base64) {
-    throw new Error("Empty imageBase64 payload");
-  }
 
   let apiKey = req.apiKey?.trim() || "";
   if (provider === "gemini") {
     apiKey = apiKey || env.GEMINI_API_KEY?.trim() || "";
-    if (!apiKey) {
-      throw new Error("Gemini API key required (set GEMINI_API_KEY or provide one in AI Settings)");
-    }
   } else if (provider === "openai") {
     apiKey = apiKey || env.OPENAI_API_KEY?.trim() || "";
-    if (!apiKey && !isLocalEndpoint(baseUrl)) {
-      throw new Error(
-        "API key required for remote OpenAI endpoint (set OPENAI_API_KEY or provide one in AI Settings)"
-      );
-    }
   }
 
-  const prompt = buildPokerPrompt(maxCards, req.hint);
-  const signal = buildAbortSignal(timeoutMs, opts.signal);
-  const t0 = performance.now();
-
-  let rawText: string;
-  if (provider === "gemini") {
-    rawText = await callGemini(fetchFn, baseUrl, model, apiKey, prompt, mimeType, base64, signal);
-  } else if (provider === "ollama") {
-    rawText = await callOllama(fetchFn, baseUrl, model, prompt, base64, signal);
-  } else {
-    rawText = await callOpenAiCompatible(
-      fetchFn,
-      baseUrl,
+  return executeDirectVlmIdentify(
+    {
+      ...req,
+      provider,
       model,
+      baseUrl,
       apiKey,
-      prompt,
-      mimeType,
-      base64,
-      signal
-    );
-  }
-
-  const normalized: { cards: VlmCardResult[]; notes: string } = parseAndNormalizeVlmResponse(
-    rawText,
-    maxCards
+    },
+    {
+      fetchFn: opts.fetchFn ?? globalThis.fetch,
+      timeoutMs,
+      signal: opts.signal,
+    }
   );
-
-  return {
-    ok: true,
-    provider,
-    model,
-    durationMs: Number((performance.now() - t0).toFixed(2)),
-    cards: normalized.cards,
-    notes: normalized.notes,
-  };
 }

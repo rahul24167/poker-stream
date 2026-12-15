@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { CardPrediction } from "../src/cv/types.js";
 import { identifyCardsWithVlm, parseImageBase64Payload } from "../src/server/vlmClient.js";
+import { executeDirectVlmIdentify } from "../src/vlm/clientCore.js";
 import { CardCornerGate, evaluateCvPredictions } from "../src/vlm/cardGate.js";
 import { assessBrowserCropQuality } from "../src/vlm/frameQuality.js";
 import { PeelMotionDetector, computeRoiRect } from "../src/vlm/motion.js";
@@ -447,5 +448,75 @@ describe("VLM Provider Adapters", () => {
     const qSharp = assessBrowserCropQuality(sharp);
     expect(qSharp.passed).toBe(true);
     expect(qSharp.sharpness).toBeGreaterThan(20);
+  });
+
+  it("executes direct browser LLM calls via shared clientCore for Ollama and Gemini", async () => {
+    const endpoints: string[] = [];
+    const resLocal = await executeDirectVlmIdentify(
+      {
+        imageBase64: "data:image/jpeg;base64,/9j/4AAQ",
+        provider: "ollama",
+        model: "qwen2.5vl:3b",
+        baseUrl: "http://127.0.0.1:11434",
+      },
+      {
+        fetchFn: async (url) => {
+          endpoints.push(url);
+          return new Response(
+            JSON.stringify({
+              message: {
+                content: JSON.stringify({
+                  readableCardFaces: true,
+                  notes: "Ace of spades",
+                  cards: [{ rank: "A", suit: "spades", confidence: 0.94 }],
+                }),
+              },
+            }),
+            { status: 200 }
+          );
+        },
+      }
+    );
+    expect(resLocal.cards[0]).toMatchObject({ rank: "A", suit: "spades" });
+
+    const resCloud = await executeDirectVlmIdentify(
+      {
+        imageBase64: "data:image/jpeg;base64,/9j/4AAQ",
+        provider: "gemini",
+        model: "gemini-2.5-flash",
+        baseUrl: "https://generativelanguage.googleapis.com",
+        apiKey: "user-device-key",
+      },
+      {
+        fetchFn: async (url) => {
+          endpoints.push(url);
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        text: JSON.stringify({
+                          readableCardFaces: true,
+                          notes: "King of diamonds",
+                          cards: [{ rank: "K", suit: "diamonds", confidence: 0.92 }],
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        },
+      }
+    );
+    expect(resCloud.cards[0]).toMatchObject({ rank: "K", suit: "diamonds" });
+    expect(endpoints).toEqual([
+      "http://127.0.0.1:11434/api/chat",
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+    ]);
   });
 });

@@ -14,6 +14,12 @@ import {
   type CameraTileElements,
   type MotionSensitivity,
 } from "./cameraSession.js";
+import {
+  dispatchRecognitionRequest,
+  testBrowserLlmConnection,
+  type LlmRouteMode,
+} from "./directRecognition.js";
+import { isLocalEndpoint } from "../vlm/clientCore.js";
 
 const STORAGE_KEY = "poker-stream:webapp-settings:v2";
 
@@ -26,6 +32,7 @@ interface CameraPref {
 interface SavedSettings {
   tableId: string;
   provider: VlmProvider;
+  routeMode: LlmRouteMode;
   models: Partial<Record<VlmProvider, string>>;
   baseUrls: Partial<Record<VlmProvider, string>>;
   autoSettle: boolean;
@@ -66,6 +73,7 @@ function loadSettings(): SavedSettings {
           parsed.provider === "gemini" || parsed.provider === "ollama" || parsed.provider === "openai"
             ? parsed.provider
             : "gemini",
+        routeMode: parsed.routeMode === "server" ? "server" : "direct",
         models: parsed.models ?? {},
         baseUrls: parsed.baseUrls ?? {},
         autoSettle: parsed.autoSettle ?? true,
@@ -78,8 +86,8 @@ function loadSettings(): SavedSettings {
           parsed.sensitivity === "strict"
             ? parsed.sensitivity
             : "balanced",
-        rememberKey: Boolean(parsed.rememberKey),
-        apiKeys: parsed.rememberKey ? parsed.apiKeys ?? {} : {},
+        rememberKey: parsed.rememberKey ?? true,
+        apiKeys: parsed.rememberKey !== false ? parsed.apiKeys ?? {} : {},
         cameras: parsed.cameras ?? {},
       };
     }
@@ -89,6 +97,7 @@ function loadSettings(): SavedSettings {
   return {
     tableId: urlTable || makeRoomId(),
     provider: "gemini",
+    routeMode: "direct",
     models: {},
     baseUrls: {},
     autoSettle: true,
@@ -96,7 +105,7 @@ function loadSettings(): SavedSettings {
     autoSendObs: true,
     obsConfig: defaultObs,
     sensitivity: "balanced",
-    rememberKey: false,
+    rememberKey: true,
     apiKeys: {},
     cameras: {},
   };
@@ -150,12 +159,15 @@ const obsFourColorEl = document.getElementById("obsFourColor") as HTMLInputEleme
 const obsShowBacksEl = document.getElementById("obsShowBacks") as HTMLInputElement;
 const obsCopyHint = document.getElementById("obsCopyHint") as HTMLDivElement;
 
+const vlmRouteModeEl = document.getElementById("vlmRouteMode") as HTMLSelectElement;
 const vlmProviderEl = document.getElementById("vlmProvider") as HTMLSelectElement;
 const vlmModelEl = document.getElementById("vlmModel") as HTMLInputElement;
 const vlmBaseUrlEl = document.getElementById("vlmBaseUrl") as HTMLInputElement;
 const vlmApiKeyEl = document.getElementById("vlmApiKey") as HTMLInputElement;
 const motionSensitivityEl = document.getElementById("motionSensitivity") as HTMLSelectElement;
 const rememberKeyEl = document.getElementById("rememberKeyEl") as HTMLInputElement;
+const testAiBtn = document.getElementById("testAiBtn") as HTMLButtonElement;
+const clearKeysBtn = document.getElementById("clearKeysBtn") as HTMLButtonElement;
 const vlmConfigHint = document.getElementById("vlmConfigHint") as HTMLDivElement;
 
 const cvCfg = createDefaultConfig();
@@ -181,40 +193,100 @@ function updateOverlayLinks(): void {
   }
 }
 
-function syncProviderInputs(): void {
-  const provider = settings.provider;
-  vlmProviderEl.value = provider;
+const DEFAULT_PROVIDER_MODELS: Record<VlmProvider, string> = {
+  gemini: "gemini-2.5-flash",
+  ollama: "qwen2.5vl:3b",
+  openai: "gpt-4o-mini",
+};
 
-  const defaults = serverConfig?.providers[provider];
-  vlmModelEl.value = settings.models[provider] ?? defaults?.defaultModel ?? "";
-  vlmModelEl.placeholder = defaults?.defaultModel ?? "";
+const DEFAULT_PROVIDER_URLS: Record<VlmProvider, string> = {
+  gemini: "https://generativelanguage.googleapis.com",
+  ollama: "http://127.0.0.1:11434",
+  openai: "https://api.openai.com/v1",
+};
 
-  vlmBaseUrlEl.value = settings.baseUrls[provider] ?? defaults?.defaultBaseUrl ?? "";
-  vlmBaseUrlEl.placeholder = defaults?.defaultBaseUrl ?? "";
-
-  vlmApiKeyEl.value = settings.rememberKey ? settings.apiKeys?.[provider] ?? "" : "";
-
-  const hasEnvKey =
+function hasServerEnvKey(provider: VlmProvider): boolean {
+  return Boolean(
     (provider === "gemini" && serverConfig?.hasGeminiKey) ||
-    (provider === "openai" && serverConfig?.hasOpenaiKey);
+      (provider === "openai" && serverConfig?.hasOpenaiKey)
+  );
+}
+
+function getEffectiveModel(): string {
+  return (
+    vlmModelEl.value.trim() ||
+    serverConfig?.providers[settings.provider]?.defaultModel ||
+    DEFAULT_PROVIDER_MODELS[settings.provider]
+  );
+}
+
+function getEffectiveBaseUrl(): string {
+  return (
+    vlmBaseUrlEl.value.trim() ||
+    serverConfig?.providers[settings.provider]?.defaultBaseUrl ||
+    DEFAULT_PROVIDER_URLS[settings.provider]
+  );
+}
+
+function refreshProviderStatusHint(): void {
+  const provider = settings.provider;
+  const baseUrl = getEffectiveBaseUrl();
+  const isLocal = provider === "ollama" || isLocalEndpoint(baseUrl);
+  const hasBrowserKey = Boolean(vlmApiKeyEl.value.trim());
+  const serverKeyAvail = hasServerEnvKey(provider);
 
   if (provider === "ollama") {
-    vlmApiKeyEl.placeholder = "Not needed for server Ollama";
-    vlmConfigHint.textContent = "Using host Ollama endpoint configured on server.";
+    vlmApiKeyEl.placeholder = "Not needed for local Ollama";
+    if (settings.routeMode === "direct") {
+      vlmConfigHint.textContent =
+        window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1"
+          ? "Direct to local Ollama (http://127.0.0.1:11434) on this device."
+          : 'Direct to Ollama on YOUR device (start Ollama with OLLAMA_ORIGINS="*" if blocked).';
+    } else {
+      vlmConfigHint.textContent = "Routing Ollama requests via app server relay.";
+    }
     vlmConfigHint.className = "cal-status";
-  } else if (hasEnvKey) {
-    vlmApiKeyEl.placeholder = "Using server API key";
-    vlmConfigHint.textContent = "Server API key detected.";
+  } else if (isLocal) {
+    vlmApiKeyEl.placeholder = "Optional for local server";
+    vlmConfigHint.textContent =
+      settings.routeMode === "direct"
+        ? `Direct to local endpoint (${baseUrl}) on your device.`
+        : `Routing to ${baseUrl} via app server.`;
     vlmConfigHint.className = "cal-status";
-  } else if (vlmApiKeyEl.value.trim()) {
-    vlmConfigHint.textContent = "Using browser-entered API key.";
+  } else if (hasBrowserKey) {
+    vlmApiKeyEl.placeholder = "Stored on this device only";
+    vlmConfigHint.textContent =
+      settings.routeMode === "direct"
+        ? `Direct ${provider} API call using key stored on your device.`
+        : `Sending via app server using key from your device.`;
+    vlmConfigHint.className = "cal-status";
+  } else if (serverKeyAvail) {
+    vlmApiKeyEl.placeholder = "Optional (server key configured)";
+    vlmConfigHint.textContent = "Server API key available (fallback relay).";
     vlmConfigHint.className = "cal-status";
   } else {
-    vlmConfigHint.textContent = "Enter your Gemini or OpenAI API key to recognize cards.";
+    vlmApiKeyEl.placeholder = "Paste key (saved on your device only)";
+    vlmConfigHint.textContent = "Enter your Gemini or OpenAI API key — saved only on your device.";
     vlmConfigHint.className = "cal-status error";
   }
 
-  providerReadout.textContent = `Provider: ${provider} (${vlmModelEl.value || "default"})`;
+  providerReadout.textContent = `Provider: ${provider} (${getEffectiveModel()})`;
+}
+
+function syncProviderInputs(): void {
+  const provider = settings.provider;
+  vlmRouteModeEl.value = settings.routeMode;
+  vlmProviderEl.value = provider;
+
+  const defaults = serverConfig?.providers[provider];
+  vlmModelEl.value = settings.models[provider] ?? defaults?.defaultModel ?? DEFAULT_PROVIDER_MODELS[provider];
+  vlmModelEl.placeholder = defaults?.defaultModel ?? DEFAULT_PROVIDER_MODELS[provider];
+
+  vlmBaseUrlEl.value = settings.baseUrls[provider] ?? defaults?.defaultBaseUrl ?? DEFAULT_PROVIDER_URLS[provider];
+  vlmBaseUrlEl.placeholder = defaults?.defaultBaseUrl ?? DEFAULT_PROVIDER_URLS[provider];
+
+  vlmApiKeyEl.value = settings.rememberKey ? settings.apiKeys?.[provider] ?? "" : "";
+  refreshProviderStatusHint();
 }
 
 function renderObsStatus(snap: OverlayControlSnapshot): void {
@@ -510,9 +582,11 @@ async function reconcileCameraSessions(): Promise<void> {
         getConfig: () => ({
           tableId: settings.tableId,
           provider: settings.provider,
-          model: vlmModelEl.value.trim() || undefined,
-          baseUrl: vlmBaseUrlEl.value.trim() || undefined,
+          model: getEffectiveModel(),
+          baseUrl: getEffectiveBaseUrl(),
           apiKey: vlmApiKeyEl.value.trim() || undefined,
+          hasServerKey: hasServerEnvKey(settings.provider),
+          routeMode: settings.routeMode,
           autoSendObs: settings.autoSendObs,
           autoSettle: settings.autoSettle,
           cardGate: settings.cardGate,
@@ -661,33 +735,33 @@ imageInput.addEventListener("change", () => {
     if (!dataUrl) return;
     aiMsReadout.textContent = "AI: Reading...";
     try {
-      const res = await fetch("/api/recognition/events", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          event_id: `evt_test_${Date.now()}`,
-          table_id: settings.tableId,
-          seat_id: "seat_01",
-          camera_id: "test_upload",
-          playerName: "Test Upload",
-          image: dataUrl,
-          provider: settings.provider,
-          model: vlmModelEl.value.trim() || undefined,
-          baseUrl: vlmBaseUrlEl.value.trim() || undefined,
-          apiKey: vlmApiKeyEl.value.trim() || undefined,
-          publishToOverlay: settings.autoSendObs,
-        }),
+      const result = await dispatchRecognitionRequest({
+        imageDataUrl: dataUrl,
+        tableId: settings.tableId,
+        seatId: "seat_01",
+        cameraId: "test_upload",
+        playerName: "Test Upload",
+        provider: settings.provider,
+        model: getEffectiveModel(),
+        baseUrl: getEffectiveBaseUrl(),
+        apiKey: vlmApiKeyEl.value.trim() || undefined,
+        hasServerKey: hasServerEnvKey(settings.provider),
+        routeMode: settings.routeMode,
+        publishToOverlay: settings.autoSendObs,
       });
-      const json = (await res.json()) as { durationMs?: number; card?: string; error?: string };
-      if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
-      if (typeof json.durationMs === "number") {
-        aiMsReadout.textContent = `AI: ${json.durationMs.toFixed(0)} ms`;
-      }
-      obsCopyHint.textContent = `Test image result: ${json.card || "No readable cards"}`;
+      aiMsReadout.textContent = `AI: ${result.durationMs.toFixed(0)} ms`;
+      const summary =
+        result.cards.length > 0
+          ? result.cards.map((c) => `${c.rank}${SUIT_UNICODE[c.suit]}`).join(" ")
+          : "No readable cards";
+      obsCopyHint.textContent = `Test image (${result.via}): ${summary}`;
       obsCopyHint.className = "cal-status";
     } catch (err) {
-      obsCopyHint.textContent = err instanceof Error ? err.message : String(err);
+      const msg = err instanceof Error ? err.message : String(err);
+      obsCopyHint.textContent = msg;
       obsCopyHint.className = "cal-status error";
+      vlmConfigHint.textContent = msg;
+      vlmConfigHint.className = "cal-status error";
     }
   };
   reader.readAsDataURL(file);
@@ -758,6 +832,12 @@ autoSendObsEl.addEventListener("change", () => {
   saveSettings();
 });
 
+vlmRouteModeEl.addEventListener("change", () => {
+  settings.routeMode = vlmRouteModeEl.value === "server" ? "server" : "direct";
+  saveSettings();
+  refreshProviderStatusHint();
+});
+
 vlmProviderEl.addEventListener("change", () => {
   settings.provider = vlmProviderEl.value as VlmProvider;
   saveSettings();
@@ -769,7 +849,7 @@ vlmModelEl.addEventListener("input", () => {
   if (val) settings.models[settings.provider] = val;
   else delete settings.models[settings.provider];
   saveSettings();
-  providerReadout.textContent = `Provider: ${settings.provider} (${val || "default"})`;
+  refreshProviderStatusHint();
 });
 
 vlmBaseUrlEl.addEventListener("input", () => {
@@ -777,7 +857,7 @@ vlmBaseUrlEl.addEventListener("input", () => {
   if (val) settings.baseUrls[settings.provider] = val;
   else delete settings.baseUrls[settings.provider];
   saveSettings();
-  syncProviderInputs();
+  refreshProviderStatusHint();
 });
 
 vlmApiKeyEl.addEventListener("input", () => {
@@ -786,7 +866,7 @@ vlmApiKeyEl.addEventListener("input", () => {
     settings.apiKeys[settings.provider] = vlmApiKeyEl.value;
     saveSettings();
   }
-  syncProviderInputs();
+  refreshProviderStatusHint();
 });
 
 rememberKeyEl.addEventListener("change", () => {
@@ -798,6 +878,28 @@ rememberKeyEl.addEventListener("change", () => {
     settings.apiKeys = {};
   }
   saveSettings();
+  refreshProviderStatusHint();
+});
+
+testAiBtn.addEventListener("click", async () => {
+  vlmConfigHint.textContent = "Testing connection...";
+  vlmConfigHint.className = "cal-status";
+  const res = await testBrowserLlmConnection({
+    provider: settings.provider,
+    baseUrl: getEffectiveBaseUrl(),
+    apiKey: vlmApiKeyEl.value.trim() || undefined,
+    routeMode: settings.routeMode,
+  });
+  vlmConfigHint.textContent = res.message;
+  vlmConfigHint.className = res.ok ? "cal-status" : "cal-status error";
+});
+
+clearKeysBtn.addEventListener("click", () => {
+  settings.apiKeys = {};
+  vlmApiKeyEl.value = "";
+  saveSettings();
+  refreshProviderStatusHint();
+  vlmConfigHint.textContent = "Cleared all API keys stored in this browser.";
 });
 
 motionSensitivityEl.addEventListener("change", () => {

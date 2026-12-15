@@ -131,17 +131,24 @@
         </section>
 
         <section class="panel">
-          <h2>AI Vision Provider</h2>
+          <h2>AI Vision Provider (Your Device / Keys)</h2>
           <p class="hint">
-            Uses <strong>Gemini API</strong>, <strong>OpenAI-compatible</strong> APIs, or local <strong>Ollama</strong> when hosted alongside one.
+            Run <strong>Ollama / LM Studio</strong> directly on your device, or use <strong>Gemini / OpenAI</strong> with keys saved locally in your browser only.
           </p>
           <div class="cal-form">
+            <div class="cal-row">
+              <label for="vlmRouteMode">Execution</label>
+              <select id="vlmRouteMode">
+                <option value="direct" selected>Your Device / Direct API (Private)</option>
+                <option value="server">Via App Server (Relay)</option>
+              </select>
+            </div>
             <div class="cal-row">
               <label for="vlmProvider">Provider</label>
               <select id="vlmProvider">
                 <option value="gemini">Gemini API</option>
-                <option value="ollama">Ollama (Local)</option>
-                <option value="openai">OpenAI / Compatible</option>
+                <option value="ollama">Ollama (Your Device)</option>
+                <option value="openai">OpenAI / LM Studio</option>
               </select>
             </div>
             <div class="cal-row">
@@ -154,7 +161,7 @@
             </div>
             <div class="cal-row">
               <label for="vlmApiKey">API Key</label>
-              <input id="vlmApiKey" type="password" autocomplete="off" placeholder="Optional if set on server" />
+              <input id="vlmApiKey" type="password" autocomplete="off" placeholder="Stored on this device only" />
             </div>
             <div class="cal-row">
               <label for="motionSensitivity">Motion</label>
@@ -165,9 +172,13 @@
               </select>
             </div>
             <label class="checkbox-label small-check">
-              <input type="checkbox" id="rememberKeyEl" />
-              Remember API key in browser storage
+              <input type="checkbox" id="rememberKeyEl" checked />
+              Save API key locally on this device only
             </label>
+            <div class="btn-row">
+              <button id="testAiBtn" class="btn secondary small">Test Connection</button>
+              <button id="clearKeysBtn" class="btn secondary small">Clear Saved Keys</button>
+            </div>
             <div id="vlmConfigHint" class="cal-status"></div>
           </div>
         </section>
