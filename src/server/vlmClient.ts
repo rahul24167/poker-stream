@@ -105,29 +105,30 @@ export function parseImageBase64Payload(imageBase64: string): {
 
 function buildPokerPrompt(maxCards: number, hint?: string): string {
   const lines = [
-    "You are a precision poker hole-card reader inspecting a camera crop of a poker table peel zone.",
-    `Identify up to ${maxCards} playing card(s) whose face/corner index is visible.`,
-    "Cards may overlap, bend into shadow, have specular glare, or be partially covered by fingers.",
-    "Carefully check corner rank + suit pip directly below it:",
-    "- Distinguish spades (pointed leaf with stem) vs clubs (three rounded lobes).",
-    "- Distinguish hearts vs diamonds.",
-    "- Distinguish 6 vs 9 by orientation relative to the suit pip directly beneath the rank, plus 3 vs 8, Q vs K, and 10 vs J.",
-    "- Only report cards that are genuinely readable. If no card face/index is readable, return cards: [].",
-    "- Confidence must be between 0.0 and 1.0.",
-    "- If possible, include boxNorm as [x0, y0, x1, y1] normalized to 0.0..1.0 around each card corner/face; otherwise omit or null.",
+    "Inspect this poker table camera crop and identify up to " + maxCards + " playing cards if their corner rank and suit are legible.",
+    "Cards may overlap/fan side-by-side, bend into shadow, have glare, or be partially covered by fingers.",
+    "1. In \"notes\": count how many card faces are visible, then scan LEFT to RIGHT and state the exact rank, ink color (black or red), and suit shape of EVERY visible card corner (or state clearly if only card backs or empty table are visible).",
+    "2. Set \"readableCardFaces\" to true ONLY if at least one card corner index (rank + suit) is clearly legible; false if only patterned card backs, hands, or background objects are visible.",
+    "3. Populate \"cards\" from left to right matching \"notes\":",
+    "- If \"readableCardFaces\" is false, \"cards\" MUST be an empty array []. Never invent or guess unseen cards.",
+    `- If multiple overlapping/fanned cards are visible (up to ${maxCards}), list EVERY clearly legible card from left to right (do not stop after the first card).`,
+    "- Suit pips directly below the rank: clubs = black 3-lobed clover, spades = black pointed leaf with stem, diamonds = red 4-point diamond, hearts = red rounded top lobes.",
+    "- Ranks: \"10\" has two digits (1 and 0), plus check J vs Q vs K, 6 vs 9, and 3 vs 8.",
+    "- confidence must be between 0.0 and 1.0.",
+    "- boxNorm (optional) should be [x0, y0, x1, y1] normalized 0.0..1.0 tightly around that card corner index, or null if unsure.",
   ];
   if (hint?.trim()) {
     lines.push(`Additional context: ${hint.trim()}`);
   }
-  lines.push(
-    'Return ONLY JSON matching: {"cards":[{"rank":"A|2|...|10|J|Q|K","suit":"spades|hearts|diamonds|clubs","confidence":0.95,"boxNorm":[0.1,0.2,0.4,0.6]}],"notes":"short note"}'
-  );
+  lines.push("Return ONLY valid JSON matching the schema.");
   return lines.join("\n");
 }
 
 const GEMINI_RESPONSE_SCHEMA = {
   type: "OBJECT",
   properties: {
+    notes: { type: "STRING" },
+    readableCardFaces: { type: "BOOLEAN" },
     cards: {
       type: "ARRAY",
       items: {
@@ -151,14 +152,15 @@ const GEMINI_RESPONSE_SCHEMA = {
         required: ["rank", "suit", "confidence"],
       },
     },
-    notes: { type: "STRING" },
   },
-  required: ["cards", "notes"],
+  required: ["notes", "readableCardFaces", "cards"],
 };
 
 const STANDARD_JSON_SCHEMA = {
   type: "object",
   properties: {
+    notes: { type: "string" },
+    readableCardFaces: { type: "boolean" },
     cards: {
       type: "array",
       items: {
@@ -181,9 +183,8 @@ const STANDARD_JSON_SCHEMA = {
         required: ["rank", "suit", "confidence"],
       },
     },
-    notes: { type: "string" },
   },
-  required: ["cards", "notes"],
+  required: ["notes", "readableCardFaces", "cards"],
   additionalProperties: false,
 };
 

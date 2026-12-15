@@ -238,6 +238,7 @@ function setBadge(label: string, kind: "idle" | "moving" | "reading" | "confirme
 }
 
 function renderIdentifiedCards(cards: VlmCardResult[]): void {
+  sendObsBtn.disabled = cards.length === 0;
   confirmedCardsEl.innerHTML = "";
   if (cards.length === 0) {
     confirmedCardsEl.innerHTML = `<div class="empty-cards">Waiting for card peel...</div>`;
@@ -252,7 +253,6 @@ function renderIdentifiedCards(cards: VlmCardResult[]): void {
     pill.innerHTML = `<div class="face">${c.rank}${sym}</div><div class="meta">${Math.round(c.confidence * 100)}% AI</div>`;
     confirmedCardsEl.appendChild(pill);
   }
-  sendObsBtn.disabled = cards.length === 0;
 }
 
 function renderObsStatus(snap: OverlayControlSnapshot): void {
@@ -472,8 +472,8 @@ function captureCropBase64(): { base64: string; roi: Box } | null {
   imgData.data.set(data);
   workCtx.putImageData(imgData, 0, 0);
 
-  // Keep local Ollama crops compact for fast CPU patch encoding while keeping cloud crops high-res
-  const maxDim = settings.provider === "ollama" ? 768 : 1280;
+  // Keep local Ollama crops compact for fast CPU/iGPU patch encoding while keeping cloud crops high-res
+  const maxDim = settings.provider === "ollama" ? 640 : 1280;
   const scale = Math.min(1, maxDim / Math.max(roi.w, roi.h));
   const outW = Math.max(1, Math.round(roi.w * scale));
   const outH = Math.max(1, Math.round(roi.h * scale));
@@ -503,6 +503,9 @@ async function identifyCurrentFrame(triggerReason: string): Promise<void> {
   activeAbortController = controller;
   isIdentifying = true;
   identifyNowBtn.disabled = true;
+  lastCards = [];
+  lastCardRoi = null;
+  renderIdentifiedCards([]);
   setBadge("AI Reading...", "reading");
   aiStatusMsg.textContent = `Sending crop (${triggerReason}) to ${settings.provider}...`;
   renderStageCanvas();

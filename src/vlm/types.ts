@@ -144,8 +144,11 @@ export function parseAndNormalizeVlmResponse(
   }
 
   const obj = parsed as Record<string, unknown>;
-  const rawCards = Array.isArray(obj.cards) ? obj.cards : [];
   const notes = typeof obj.notes === "string" ? obj.notes.trim() : "";
+  if (obj.readableCardFaces === false) {
+    return { cards: [], notes };
+  }
+  const rawCards = Array.isArray(obj.cards) ? obj.cards : [];
 
   const bestByCard = new Map<string, VlmCardResult>();
   for (const item of rawCards) {

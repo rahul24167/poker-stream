@@ -60,6 +60,19 @@ describe("VLM Response Normalization", () => {
   it("throws on malformed JSON", () => {
     expect(() => parseAndNormalizeVlmResponse("not json at all", 2)).toThrow(/invalid JSON/);
   });
+
+  it("clears hallucinated cards when readableCardFaces is false", () => {
+    const res = parseAndNormalizeVlmResponse(
+      JSON.stringify({
+        notes: "two face-down cards on wooden table",
+        readableCardFaces: false,
+        cards: [{ rank: "A", suit: "diamonds", confidence: 0.95 }],
+      }),
+      2
+    );
+    expect(res.cards).toEqual([]);
+    expect(res.notes).toBe("two face-down cards on wooden table");
+  });
 });
 
 describe("PeelMotionDetector", () => {
