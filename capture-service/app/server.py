@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from pathlib import Path
+import threading
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Response
@@ -37,6 +38,12 @@ class CaptureServiceManager:
         self.publish_to_overlay = publish_to_overlay
         self.workers: dict[str, CameraWorker] = {}
         self.global_events: list[dict[str, Any]] = []
+        self._sync_client = RecognitionApiClient(
+            endpoint_url=recognition_url,
+            publish_to_overlay=publish_to_overlay,
+        )
+        self._sync_stop = threading.Event()
+        self._sync_thread: threading.Thread | None = None
 
         for seat in seats:
             vis = self._build_visibility_detector()
@@ -66,10 +73,34 @@ class CaptureServiceManager:
     def start_all(self) -> None:
         for w in self.workers.values():
             w.start()
+        if self.publish_to_overlay and (self._sync_thread is None or not self._sync_thread.is_alive()):
+            self._sync_stop.clear()
+            self._sync_thread = threading.Thread(
+                target=self._overlay_seat_sync_loop, name="overlay-seat-sync", daemon=True
+            )
+            self._sync_thread.start()
 
     def stop_all(self) -> None:
+        self._sync_stop.set()
+        if self._sync_thread is not None:
+            self._sync_thread.join(timeout=2.0)
+            self._sync_thread = None
         for w in self.workers.values():
             w.stop()
+
+    def _overlay_seat_sync_loop(self) -> None:
+        while not self._sync_stop.is_set():
+            payload = [
+                {
+                    "seat_id": w.seat.seat_id,
+                    "camera_id": w.seat.camera_id,
+                    "player_name": w.seat.player_name,
+                    "camera_connected": w.camera_connected,
+                }
+                for w in self.workers.values()
+            ]
+            self._sync_client.sync_overlay_seats(payload)
+            self._sync_stop.wait(2.0)
 
 
 DASHBOARD_HTML = """<!doctype html>

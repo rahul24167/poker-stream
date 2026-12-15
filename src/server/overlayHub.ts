@@ -6,12 +6,28 @@ import {
   type OverlayControlSnapshot,
   type OverlayPosition,
   type OverlayQueueItem,
+  type OverlaySeatState,
 } from "../vlm/overlayTypes.js";
 import { normalizeRank, normalizeSuit } from "../vlm/types.js";
 
 export interface OverlayHubOptions {
   nowFn?: () => number;
   heartbeatMs?: number;
+}
+
+export interface SyncedCameraSeatInput {
+  seatId: string;
+  cameraId?: string;
+  playerName?: string;
+  connected: boolean;
+}
+
+export interface SeatPublishInput {
+  seatId: string;
+  cameraId?: string;
+  playerName?: string;
+  cards: OverlayCard[];
+  immediate?: boolean;
 }
 
 interface PendingTimerItem {
@@ -26,6 +42,18 @@ const VALID_POSITIONS = new Set<OverlayPosition>([
   "top-left",
   "top-right",
 ]);
+
+function cloneSeat(seat: OverlaySeatState): OverlaySeatState {
+  return {
+    seatId: seat.seatId,
+    ...(seat.cameraId ? { cameraId: seat.cameraId } : {}),
+    playerName: seat.playerName,
+    connected: seat.connected,
+    cards: seat.cards.map((c) => ({ ...c })),
+    handId: seat.handId,
+    updatedAt: seat.updatedAt,
+  };
+}
 
 export function sanitizeOverlayCards(raw: unknown, maxCards = 2): OverlayCard[] {
   if (!Array.isArray(raw)) return [];
@@ -63,6 +91,10 @@ export class OverlayHub {
   private displayedHandId = 0;
   private displayedUpdatedAt: number | null = null;
 
+  private syncedCameraOrder: string[] | null = null;
+  private liveSeats = new Map<string, OverlaySeatState>();
+  private displayedSeats = new Map<string, OverlaySeatState>();
+
   private pending: PendingTimerItem[] = [];
   private clients = new Map<Response, "obs" | "control">();
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -80,17 +112,49 @@ export class OverlayHub {
     return n;
   }
 
+  private orderedSeats(source: Map<string, OverlaySeatState>): OverlaySeatState[] {
+    if (this.syncedCameraOrder !== null) {
+      const out: OverlaySeatState[] = [];
+      const seen = new Set<string>();
+      for (const seatId of this.syncedCameraOrder) {
+        const seat = source.get(seatId);
+        if (seat && seat.connected) {
+          out.push(cloneSeat(seat));
+          seen.add(seatId);
+        }
+      }
+      for (const [seatId, seat] of source.entries()) {
+        if (!seen.has(seatId) && (seat.connected || seat.cards.length > 0)) {
+          out.push(cloneSeat(seat));
+        }
+      }
+      return out;
+    }
+    return Array.from(source.values()).map(cloneSeat);
+  }
+
   public getSnapshot(): OverlayControlSnapshot {
     const queue = this.pending.map((p) => p.item);
+    const liveSeats = this.orderedSeats(this.liveSeats);
+    const displayedSeats = this.orderedSeats(this.displayedSeats);
+    const hasConnectedSyncedSeat =
+      this.syncedCameraOrder !== null && displayedSeats.some((s) => s.connected);
+    const hasAnySeatCards = displayedSeats.some((s) => s.cards.length > 0);
     return {
       live: {
         cards: this.liveCards.map((c) => ({ ...c })),
+        seats: liveSeats,
         handId: this.liveHandId,
         queuedAt: this.liveQueuedAt,
       },
       displayed: {
         cards: this.displayedCards.map((c) => ({ ...c })),
-        visible: this.displayedCards.length > 0 || this.config.showFoldedBacks,
+        seats: displayedSeats,
+        visible:
+          this.displayedCards.length > 0 ||
+          hasAnySeatCards ||
+          hasConnectedSyncedSeat ||
+          this.config.showFoldedBacks,
         updatedAt: this.displayedUpdatedAt,
         handId: this.displayedHandId,
         config: { ...this.config },
@@ -132,6 +196,111 @@ export class OverlayHub {
     return this.getSnapshot();
   }
 
+  public syncConnectedSeats(seatsInput: SyncedCameraSeatInput[]): OverlayControlSnapshot {
+    const nextOrder: string[] = [];
+    const connectedSet = new Set<string>();
+    const prevSig = JSON.stringify(this.orderedSeats(this.displayedSeats).map((s) => [s.seatId, s.playerName, s.connected]));
+
+    for (const raw of seatsInput) {
+      const seatId = raw.seatId.trim();
+      if (!seatId) continue;
+      const connected = Boolean(raw.connected);
+      const playerName = (raw.playerName?.trim() || seatId).slice(0, 32);
+      if (connected) {
+        nextOrder.push(seatId);
+        connectedSet.add(seatId);
+      }
+
+      for (const store of [this.liveSeats, this.displayedSeats]) {
+        const existing = store.get(seatId);
+        if (existing) {
+          existing.playerName = playerName;
+          existing.connected = connected;
+          if (raw.cameraId) existing.cameraId = raw.cameraId;
+          if (!connected) {
+            existing.cards = [];
+          }
+        } else if (connected) {
+          store.set(seatId, {
+            seatId,
+            ...(raw.cameraId ? { cameraId: raw.cameraId } : {}),
+            playerName,
+            connected: true,
+            cards: [],
+            handId: 0,
+            updatedAt: null,
+          });
+        }
+      }
+    }
+
+    for (const store of [this.liveSeats, this.displayedSeats]) {
+      for (const [seatId, seat] of store.entries()) {
+        if (!connectedSet.has(seatId)) {
+          seat.connected = false;
+          seat.cards = [];
+          store.delete(seatId);
+        }
+      }
+    }
+
+    this.syncedCameraOrder = nextOrder;
+    const nextSig = JSON.stringify(this.orderedSeats(this.displayedSeats).map((s) => [s.seatId, s.playerName, s.connected]));
+    if (nextSig !== prevSig) {
+      this.broadcastState();
+    }
+    return this.getSnapshot();
+  }
+
+  public publishSeatCards(input: SeatPublishInput): OverlayControlSnapshot {
+    const cards = input.cards.map((c) => ({ ...c }));
+    const seatId = input.seatId.trim() || "seat_01";
+    const playerName = (input.playerName?.trim() || seatId).slice(0, 32);
+    const now = this.nowFn();
+    const handId = ++this.nextHandId;
+    const immediate = Boolean(input.immediate);
+
+    this.liveCards = cards;
+    this.liveHandId = handId;
+    this.liveQueuedAt = now;
+
+    const existingLive = this.liveSeats.get(seatId);
+    this.liveSeats.set(seatId, {
+      seatId,
+      ...(input.cameraId || existingLive?.cameraId ? { cameraId: input.cameraId ?? existingLive?.cameraId } : {}),
+      playerName,
+      connected: true,
+      cards,
+      handId,
+      updatedAt: now,
+    });
+
+    if (this.syncedCameraOrder !== null && !this.syncedCameraOrder.includes(seatId)) {
+      this.syncedCameraOrder.push(seatId);
+    }
+
+    if (this.liveSeats.size === 1) {
+      this.config.playerName = playerName;
+    }
+
+    if (immediate || this.config.delaySec <= 0) {
+      if (immediate) this.clearPendingTimers(seatId);
+      this.applyDisplay("seat-cards", cards, handId, now, {
+        seatId,
+        cameraId: input.cameraId,
+        playerName,
+      });
+      return this.getSnapshot();
+    }
+
+    this.enqueue("seat-cards", cards, handId, now, this.config.delaySec * 1000, {
+      seatId,
+      cameraId: input.cameraId,
+      playerName,
+    });
+    return this.getSnapshot();
+  }
+
   public publishCards(cardsInput: OverlayCard[], immediate = false): OverlayControlSnapshot {
     const cards = cardsInput.map((c) => ({ ...c }));
     const now = this.nowFn();
@@ -150,12 +319,39 @@ export class OverlayHub {
     return this.getSnapshot();
   }
 
-  public resetHand(immediate = false): OverlayControlSnapshot {
+  public resetHand(immediate = false, seatId?: string): OverlayControlSnapshot {
     const now = this.nowFn();
     const handId = ++this.nextHandId;
+
+    if (seatId) {
+      const seat = this.liveSeats.get(seatId);
+      if (seat) {
+        seat.cards = [];
+        seat.handId = handId;
+        seat.updatedAt = now;
+      }
+      if (this.liveSeats.size <= 1) {
+        this.liveCards = [];
+        this.liveHandId = handId;
+        this.liveQueuedAt = now;
+      }
+      if (immediate || this.config.delaySec <= 0) {
+        if (immediate) this.clearPendingTimers(seatId);
+        this.applyDisplay("reset", [], handId, now, { seatId });
+        return this.getSnapshot();
+      }
+      this.enqueue("reset", [], handId, now, this.config.delaySec * 1000, { seatId });
+      return this.getSnapshot();
+    }
+
     this.liveCards = [];
     this.liveHandId = handId;
     this.liveQueuedAt = now;
+    for (const seat of this.liveSeats.values()) {
+      seat.cards = [];
+      seat.handId = handId;
+      seat.updatedAt = now;
+    }
 
     if (immediate || this.config.delaySec <= 0) {
       if (immediate) this.clearPendingTimers();
@@ -214,15 +410,19 @@ export class OverlayHub {
   }
 
   private enqueue(
-    type: "cards" | "reset",
+    type: "cards" | "reset" | "seat-cards",
     cards: OverlayCard[],
     handId: number,
     now: number,
-    delayMs: number
+    delayMs: number,
+    seatMeta?: { seatId?: string; cameraId?: string; playerName?: string }
   ): void {
     const item: OverlayQueueItem = {
       id: this.nextEventId++,
       type,
+      ...(seatMeta?.seatId ? { seatId: seatMeta.seatId } : {}),
+      ...(seatMeta?.cameraId ? { cameraId: seatMeta.cameraId } : {}),
+      ...(seatMeta?.playerName ? { playerName: seatMeta.playerName } : {}),
       cards,
       handId,
       enqueuedAt: now,
@@ -231,7 +431,11 @@ export class OverlayHub {
 
     const timer = setTimeout(() => {
       this.pending = this.pending.filter((p) => p.item.id !== item.id);
-      this.applyDisplay(item.type, item.cards, item.handId, this.nowFn());
+      this.applyDisplay(item.type, item.cards, item.handId, this.nowFn(), {
+        seatId: item.seatId,
+        cameraId: item.cameraId,
+        playerName: item.playerName,
+      });
     }, delayMs);
 
     this.pending.push({ item, timer });
@@ -239,18 +443,59 @@ export class OverlayHub {
   }
 
   private applyDisplay(
-    _type: "cards" | "reset",
+    type: "cards" | "reset" | "seat-cards",
     cards: OverlayCard[],
     handId: number,
-    now: number
+    now: number,
+    seatMeta?: { seatId?: string; cameraId?: string; playerName?: string }
   ): void {
+    if (type === "seat-cards" && seatMeta?.seatId) {
+      const seatId = seatMeta.seatId;
+      const existing = this.displayedSeats.get(seatId);
+      const playerName = (seatMeta.playerName?.trim() || existing?.playerName || seatId).slice(0, 32);
+      this.displayedSeats.set(seatId, {
+        seatId,
+        ...(seatMeta.cameraId || existing?.cameraId ? { cameraId: seatMeta.cameraId ?? existing?.cameraId } : {}),
+        playerName,
+        connected: true,
+        cards: cards.map((c) => ({ ...c })),
+        handId,
+        updatedAt: now,
+      });
+    } else if (type === "reset" && seatMeta?.seatId) {
+      const existing = this.displayedSeats.get(seatMeta.seatId);
+      if (existing) {
+        existing.cards = [];
+        existing.handId = handId;
+        existing.updatedAt = now;
+      }
+    } else if (type === "reset") {
+      for (const seat of this.displayedSeats.values()) {
+        seat.cards = [];
+        seat.handId = handId;
+        seat.updatedAt = now;
+      }
+    }
+
     this.displayedCards = cards.map((c) => ({ ...c }));
     this.displayedHandId = handId;
     this.displayedUpdatedAt = now;
     this.broadcastState();
   }
 
-  private clearPendingTimers(): void {
+  private clearPendingTimers(seatId?: string): void {
+    if (seatId) {
+      const keep: PendingTimerItem[] = [];
+      for (const p of this.pending) {
+        if (p.item.seatId === seatId) {
+          clearTimeout(p.timer);
+        } else {
+          keep.push(p);
+        }
+      }
+      this.pending = keep;
+      return;
+    }
     for (const p of this.pending) {
       clearTimeout(p.timer);
     }

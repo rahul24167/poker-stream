@@ -163,5 +163,38 @@ describe("Express V0 API", () => {
     const overlayState = await request(app).get("/api/overlay/state");
     expect(overlayState.body.displayed.config.playerName).toBe("seat_03");
     expect(overlayState.body.displayed.cards).toHaveLength(2);
+
+    // Multi-camera seat sync + independent second seat recognition preserves both seats
+    const syncRes = await request(app)
+      .post("/api/overlay/seats")
+      .send({
+        seats: [
+          { seat_id: "seat_03", camera_id: "camera_01", player_name: "Seat 3", camera_connected: true },
+          { seat_id: "seat_04", camera_id: "camera_02", player_name: "Seat 4", camera_connected: true },
+        ],
+      });
+    expect(syncRes.status).toBe(200);
+    expect(syncRes.body.displayed.seats).toHaveLength(2);
+
+    const evt2Res = await request(app)
+      .post("/api/recognition/events")
+      .send({
+        event_id: "evt_002",
+        table_id: "table_01",
+        seat_id: "seat_04",
+        camera_id: "camera_02",
+        playerName: "Seat 4",
+        timestamp: "2026-12-16T00:05:00Z",
+        image: "data:image/jpeg;base64,/9j/4AAQ",
+        publishToOverlay: true,
+      });
+    expect(evt2Res.status).toBe(200);
+
+    const multiState = await request(app).get("/api/overlay/state");
+    expect(multiState.body.displayed.seats).toHaveLength(2);
+    expect(multiState.body.displayed.seats[0].seatId).toBe("seat_03");
+    expect(multiState.body.displayed.seats[0].cards).toHaveLength(2);
+    expect(multiState.body.displayed.seats[1].seatId).toBe("seat_04");
+    expect(multiState.body.displayed.seats[1].cards).toHaveLength(2);
   });
 });

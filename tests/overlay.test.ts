@@ -199,4 +199,56 @@ describe("Express OBS Overlay Routes & SSE", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it("shows as many seats as connected cameras and preserves independent seat reveals", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-16T00:05:00Z"));
+    const hub = new OverlayHub();
+    hubs.push(hub);
+
+    const synced = hub.syncConnectedSeats([
+      { seatId: "seat_01", cameraId: "camera_01", playerName: "Seat 1 (Hero)", connected: true },
+      { seatId: "seat_02", cameraId: "camera_02", playerName: "Seat 2", connected: true },
+    ]);
+    expect(synced.displayed.visible).toBe(true);
+    expect(synced.displayed.seats.map((s) => s.seatId)).toEqual(["seat_01", "seat_02"]);
+
+    hub.publishSeatCards({
+      seatId: "seat_01",
+      cameraId: "camera_01",
+      playerName: "Seat 1 (Hero)",
+      cards: [
+        { rank: "A", suit: "hearts", confidence: 0.9 },
+        { rank: "9", suit: "spades", confidence: 0.9 },
+      ],
+    });
+    const afterTwo = hub.publishSeatCards({
+      seatId: "seat_02",
+      cameraId: "camera_02",
+      playerName: "Seat 2",
+      cards: [
+        { rank: "K", suit: "clubs", confidence: 0.92 },
+        { rank: "Q", suit: "diamonds", confidence: 0.91 },
+      ],
+    });
+    expect(afterTwo.displayed.seats).toHaveLength(2);
+    expect(afterTwo.displayed.seats[0].cards.map((c) => `${c.rank}${c.suit[0]}`)).toEqual(["Ah", "9s"]);
+    expect(afterTwo.displayed.seats[1].cards.map((c) => `${c.rank}${c.suit[0]}`)).toEqual(["Kc", "Qd"]);
+
+    // Disconnecting camera 2 drops seat_02 while keeping seat_01 intact
+    const oneCam = hub.syncConnectedSeats([
+      { seatId: "seat_01", cameraId: "camera_01", playerName: "Seat 1 (Hero)", connected: true },
+      { seatId: "seat_02", cameraId: "camera_02", playerName: "Seat 2", connected: false },
+    ]);
+    expect(oneCam.displayed.seats.map((s) => s.seatId)).toEqual(["seat_01"]);
+    expect(oneCam.displayed.seats[0].cards).toHaveLength(2);
+
+    // Reconnecting camera 2 + adding camera 3 scales to 3 seats cleanly
+    const threeCams = hub.syncConnectedSeats([
+      { seatId: "seat_01", cameraId: "camera_01", playerName: "Seat 1 (Hero)", connected: true },
+      { seatId: "seat_02", cameraId: "camera_02", playerName: "Seat 2", connected: true },
+      { seatId: "seat_03", cameraId: "camera_03", playerName: "Seat 3", connected: true },
+    ]);
+    expect(threeCams.displayed.seats.map((s) => s.seatId)).toEqual(["seat_01", "seat_02", "seat_03"]);
+  });
 });

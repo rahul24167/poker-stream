@@ -9,10 +9,7 @@ import type {
 import { normalizeRank, normalizeSuit } from "../vlm/types.js";
 
 const overlayRoot = document.getElementById("overlayRoot") as HTMLDivElement;
-const broadcastPill = document.getElementById("broadcastPill") as HTMLDivElement;
-const playerHeader = document.getElementById("playerHeader") as HTMLDivElement;
-const playerNameText = document.getElementById("playerNameText") as HTMLSpanElement;
-const cardsRow = document.getElementById("cardsRow") as HTMLDivElement;
+const seatsRow = document.getElementById("seatsRow") as HTMLDivElement;
 
 const SUIT_SVG_PATHS: Record<Suit, string> = {
   spades:
@@ -69,7 +66,7 @@ const fourColorParam = params.has("fourColor") ? params.get("fourColor") === "1"
 const backsParam = params.has("backs") ? params.get("backs") === "1" : null;
 const demoCards = parseDemoCards(params.get("demo"));
 
-let lastRenderedHandId = -1;
+const lastSeatHandIds = new Map<string, number>();
 let lastSignature = "";
 
 function resolveConfig(base: OverlayConfig): OverlayConfig {
@@ -86,40 +83,34 @@ function resolveConfig(base: OverlayConfig): OverlayConfig {
   };
 }
 
-function renderOverlay(state: OverlayPublicState): void {
-  const cfg = resolveConfig(state.config);
-  const cards = demoCards ?? state.cards;
-  const visible = demoCards ? true : cards.length > 0 || cfg.showFoldedBacks;
+function buildSeatPill(
+  playerLabel: string,
+  cards: OverlayCard[],
+  cfg: OverlayConfig,
+  animateReveal: boolean,
+  waiting: boolean
+): HTMLDivElement {
+  const pill = document.createElement("div");
+  pill.className = `broadcast-pill${waiting ? " waiting" : ""}`;
 
-  const sig = JSON.stringify({
-    cards: cards.map((c) => `${c.rank}:${c.suit}`),
-    visible,
-    handId: state.handId,
-    cfg,
-  });
-  if (sig === lastSignature) return;
-  lastSignature = sig;
+  if (playerLabel) {
+    const header = document.createElement("div");
+    header.className = "player-header";
 
-  overlayRoot.className = `overlay-stage pos-${cfg.position}`;
-  overlayRoot.style.setProperty("--obs-scale", String(cfg.scale));
+    const dot = document.createElement("span");
+    dot.className = `live-dot${waiting ? " waiting" : ""}`;
 
-  if (cfg.playerName) {
-    playerHeader.classList.remove("hidden");
-    playerNameText.textContent = cfg.playerName;
-  } else {
-    playerHeader.classList.add("hidden");
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "player-name";
+    nameSpan.textContent = playerLabel;
+
+    header.appendChild(dot);
+    header.appendChild(nameSpan);
+    pill.appendChild(header);
   }
 
-  broadcastPill.classList.toggle("is-hidden", !visible);
-  if (!visible) {
-    lastRenderedHandId = state.handId;
-    return;
-  }
-
-  const animateReveal = state.handId !== lastRenderedHandId;
-  lastRenderedHandId = state.handId;
-
-  cardsRow.innerHTML = "";
+  const row = document.createElement("div");
+  row.className = "cards-row";
 
   if (cards.length === 0) {
     for (let i = 0; i < 2; i++) {
@@ -128,9 +119,10 @@ function renderOverlay(state: OverlayPublicState): void {
       const inner = document.createElement("div");
       inner.className = "obs-card-back-inner";
       back.appendChild(inner);
-      cardsRow.appendChild(back);
+      row.appendChild(back);
     }
-    return;
+    pill.appendChild(row);
+    return pill;
   }
 
   for (const card of cards) {
@@ -156,8 +148,77 @@ function renderOverlay(state: OverlayPublicState): void {
     el.appendChild(corner);
     el.appendChild(makeSuitSvg(card.suit, "obs-card-center-suit"));
 
-    cardsRow.appendChild(el);
+    row.appendChild(el);
   }
+
+  pill.appendChild(row);
+  return pill;
+}
+
+function renderOverlay(state: OverlayPublicState): void {
+  const cfg = resolveConfig(state.config);
+  const activeSeats =
+    !demoCards && Array.isArray(state.seats) && state.seats.length > 0 ? state.seats : null;
+
+  const sig = activeSeats
+    ? JSON.stringify({
+        seats: activeSeats.map((s) => ({
+          id: s.seatId,
+          name: s.playerName,
+          connected: s.connected,
+          cards: s.cards.map((c) => `${c.rank}:${c.suit}`),
+          handId: s.handId,
+        })),
+        visible: state.visible,
+        cfg,
+      })
+    : JSON.stringify({
+        cards: (demoCards ?? state.cards).map((c) => `${c.rank}:${c.suit}`),
+        visible: demoCards ? true : state.cards.length > 0 || cfg.showFoldedBacks,
+        handId: state.handId,
+        cfg,
+      });
+
+  if (sig === lastSignature) return;
+  lastSignature = sig;
+
+  overlayRoot.className = `overlay-stage pos-${cfg.position}`;
+  overlayRoot.style.setProperty("--obs-scale", String(cfg.scale));
+
+  if (activeSeats) {
+    const visible = state.visible || activeSeats.some((s) => s.cards.length > 0 || s.connected);
+    seatsRow.classList.toggle("is-hidden", !visible);
+    if (!visible) return;
+
+    seatsRow.innerHTML = "";
+    const activeIds = new Set<string>();
+    for (const seat of activeSeats) {
+      activeIds.add(seat.seatId);
+      const prevHand = lastSeatHandIds.get(seat.seatId) ?? -1;
+      const animateReveal = seat.cards.length > 0 && seat.handId !== prevHand;
+      lastSeatHandIds.set(seat.seatId, seat.handId);
+      seatsRow.appendChild(
+        buildSeatPill(seat.playerName, seat.cards, cfg, animateReveal, seat.cards.length === 0)
+      );
+    }
+    for (const oldId of Array.from(lastSeatHandIds.keys())) {
+      if (!activeIds.has(oldId)) lastSeatHandIds.delete(oldId);
+    }
+    return;
+  }
+
+  const cards = demoCards ?? state.cards;
+  const visible = demoCards ? true : cards.length > 0 || cfg.showFoldedBacks;
+  seatsRow.classList.toggle("is-hidden", !visible);
+  if (!visible) {
+    lastSeatHandIds.set("__single__", state.handId);
+    return;
+  }
+
+  const animateReveal = state.handId !== (lastSeatHandIds.get("__single__") ?? -1);
+  lastSeatHandIds.set("__single__", state.handId);
+  seatsRow.innerHTML = "";
+  seatsRow.appendChild(buildSeatPill(cfg.playerName, cards, cfg, animateReveal, cards.length === 0));
 }
 
 function connectOverlayStream(): void {
@@ -180,6 +241,7 @@ async function boot(): Promise<void> {
   if (demoCards) {
     renderOverlay({
       cards: demoCards,
+      seats: [],
       visible: true,
       updatedAt: Date.now(),
       handId: 1,

@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from app.client import RecognitionApiClient
 from app.models import SeatConfig
 from app.server import CaptureServiceManager, create_capture_app
 
@@ -35,3 +36,27 @@ def test_capture_service_api_multi_seat_management(tmp_path: Path) -> None:
         evts = client.get("/events")
         assert evts.status_code == 200
         assert evts.json() == []
+
+
+def test_sync_overlay_seats_targets_overlay_endpoint(monkeypatch) -> None:
+    calls: list[tuple[str, dict]] = []
+
+    class _Resp:
+        ok = True
+
+    def fake_post(url: str, json: dict, timeout: float):  # type: ignore[no-untyped-def]
+        calls.append((url, json))
+        return _Resp()
+
+    monkeypatch.setattr("app.client.requests.post", fake_post)
+    client = RecognitionApiClient(endpoint_url="http://127.0.0.1:3000/api/recognition/events")
+    ok = client.sync_overlay_seats(
+        [
+            {"seat_id": "seat_01", "camera_id": "camera_01", "player_name": "Hero", "camera_connected": True},
+            {"seat_id": "seat_02", "camera_id": "camera_02", "player_name": "Seat 2", "camera_connected": True},
+        ]
+    )
+    assert ok is True
+    assert len(calls) == 1
+    assert calls[0][0] == "http://127.0.0.1:3000/api/overlay/seats"
+    assert len(calls[0][1]["seats"]) == 2

@@ -188,20 +188,29 @@ export function createApp(options: AppOptions = {}): Express {
           ? Number(Math.max(...result.cards.map((c) => c.confidence)).toFixed(4))
           : 0;
 
+      const resolvedSeatId =
+        typeof seat_id === "string" && seat_id.trim() ? seat_id.trim() : "seat_01";
+      const resolvedCameraId =
+        typeof camera_id === "string" && camera_id.trim() ? camera_id.trim() : "camera_01";
+      const resolvedPlayerName =
+        typeof playerName === "string" && playerName.trim()
+          ? playerName.trim()
+          : resolvedSeatId;
+
       if (publishToOverlay === true && result.cards.length > 0) {
-        if (typeof playerName === "string" && playerName.trim()) {
-          overlayHub.updateConfig({ playerName: playerName.trim() });
-        } else if (typeof seat_id === "string" && seat_id.trim()) {
-          overlayHub.updateConfig({ playerName: seat_id.trim() });
-        }
-        overlayHub.publishCards(result.cards);
+        overlayHub.publishSeatCards({
+          seatId: resolvedSeatId,
+          cameraId: resolvedCameraId,
+          playerName: resolvedPlayerName,
+          cards: result.cards,
+        });
       }
 
       const record = {
         event_id: eventId,
         table_id: typeof table_id === "string" ? table_id : "table_01",
-        seat_id: typeof seat_id === "string" ? seat_id : "seat_01",
-        camera_id: typeof camera_id === "string" ? camera_id : "camera_01",
+        seat_id: resolvedSeatId,
+        camera_id: resolvedCameraId,
         timestamp: typeof timestamp === "string" ? timestamp : new Date().toISOString(),
         status: result.cards.length > 0 ? "success" : "no_cards",
         card: cardString,
@@ -237,22 +246,60 @@ export function createApp(options: AppOptions = {}): Express {
   });
 
   app.post("/api/overlay/publish", (req, res) => {
-    const { cards, immediate } = req.body ?? {};
+    const { cards, immediate, seatId, cameraId, playerName } = req.body ?? {};
     if (!Array.isArray(cards)) {
       res.status(400).json({ error: "Expected { cards: [...] } in request body" });
       return;
     }
     const sanitized = sanitizeOverlayCards(cards);
+    const hasSeat = typeof seatId === "string" && seatId.trim().length > 0;
     const snapshot =
       sanitized.length > 0
-        ? overlayHub.publishCards(sanitized, Boolean(immediate))
-        : overlayHub.resetHand(Boolean(immediate));
+        ? hasSeat
+          ? overlayHub.publishSeatCards({
+              seatId: seatId.trim(),
+              cameraId: typeof cameraId === "string" ? cameraId.trim() : undefined,
+              playerName: typeof playerName === "string" ? playerName.trim() : undefined,
+              cards: sanitized,
+              immediate: Boolean(immediate),
+            })
+          : overlayHub.publishCards(sanitized, Boolean(immediate))
+        : overlayHub.resetHand(Boolean(immediate), hasSeat ? seatId.trim() : undefined);
     res.json(snapshot);
   });
 
+  app.post("/api/overlay/seats", (req, res) => {
+    const rawSeats = req.body?.seats;
+    if (!Array.isArray(rawSeats)) {
+      res.status(400).json({ error: "Expected { seats: [...] } in request body" });
+      return;
+    }
+    const normalized = rawSeats
+      .filter((s: unknown): s is Record<string, unknown> => Boolean(s && typeof s === "object"))
+      .map((s) => ({
+        seatId: String(s.seatId ?? s.seat_id ?? "").trim(),
+        cameraId:
+          typeof (s.cameraId ?? s.camera_id) === "string"
+            ? String(s.cameraId ?? s.camera_id).trim()
+            : undefined,
+        playerName:
+          typeof (s.playerName ?? s.player_name) === "string"
+            ? String(s.playerName ?? s.player_name).trim()
+            : undefined,
+        connected: Boolean(s.connected ?? s.camera_connected),
+      }))
+      .filter((s) => s.seatId.length > 0);
+    res.json(overlayHub.syncConnectedSeats(normalized));
+  });
+
   app.post("/api/overlay/reset", (req, res) => {
-    const { immediate } = req.body ?? {};
-    res.json(overlayHub.resetHand(Boolean(immediate)));
+    const { immediate, seatId } = req.body ?? {};
+    res.json(
+      overlayHub.resetHand(
+        Boolean(immediate),
+        typeof seatId === "string" && seatId.trim() ? seatId.trim() : undefined
+      )
+    );
   });
 
   app.post("/api/overlay/config", (req, res) => {

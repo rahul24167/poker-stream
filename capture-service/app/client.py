@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urljoin
 
 import requests
 
@@ -89,3 +90,14 @@ class RecognitionApiClient:
             confidence=0.0,
             error=last_err,
         )
+
+    def sync_overlay_seats(self, seats: list[dict[str, Any]]) -> bool:
+        """Register connected camera seats with the Express OBS overlay hub."""
+        if not self.publish_to_overlay:
+            return False
+        url = urljoin(self.endpoint_url, "/api/overlay/seats")
+        try:
+            resp = requests.post(url, json={"seats": seats}, timeout=3.0)
+            return resp.ok
+        except requests.RequestException:
+            return False

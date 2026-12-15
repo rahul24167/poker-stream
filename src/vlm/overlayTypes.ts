@@ -13,6 +13,16 @@ export interface OverlayCard {
   confidence: number;
 }
 
+export interface OverlaySeatState {
+  seatId: string;
+  cameraId?: string;
+  playerName: string;
+  connected: boolean;
+  cards: OverlayCard[];
+  handId: number;
+  updatedAt: number | null;
+}
+
 export interface OverlayConfig {
   playerName: string;
   delaySec: number;
@@ -24,7 +34,10 @@ export interface OverlayConfig {
 
 export interface OverlayQueueItem {
   id: number;
-  type: "cards" | "reset";
+  type: "cards" | "reset" | "seat-cards";
+  seatId?: string;
+  cameraId?: string;
+  playerName?: string;
   cards: OverlayCard[];
   handId: number;
   enqueuedAt: number;
@@ -33,6 +46,7 @@ export interface OverlayQueueItem {
 
 export interface OverlayPublicState {
   cards: OverlayCard[];
+  seats: OverlaySeatState[];
   visible: boolean;
   updatedAt: number | null;
   handId: number;
@@ -44,6 +58,7 @@ export interface OverlayPublicState {
 export interface OverlayControlSnapshot {
   live: {
     cards: OverlayCard[];
+    seats: OverlaySeatState[];
     handId: number;
     queuedAt: number | null;
   };

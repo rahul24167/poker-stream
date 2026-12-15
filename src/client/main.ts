@@ -300,11 +300,21 @@ function renderObsStatus(snap: OverlayControlSnapshot): void {
   obsViewersBadge.className = count > 0 ? "status-pill confirmed" : "status-pill";
 
   const onAirText =
-    snap.displayed.cards.length > 0
-      ? snap.displayed.cards.map((c) => `${c.rank}${SUIT_UNICODE[c.suit]}`).join(" ")
-      : snap.displayed.config.showFoldedBacks
-        ? "Card Backs"
-        : "Hidden";
+    snap.displayed.seats && snap.displayed.seats.length > 0
+      ? snap.displayed.seats
+          .map((s) => {
+            const seatCards =
+              s.cards.length > 0
+                ? s.cards.map((c) => `${c.rank}${SUIT_UNICODE[c.suit]}`).join(" ")
+                : "Backs";
+            return `${s.playerName}: ${seatCards}`;
+          })
+          .join(" | ")
+      : snap.displayed.cards.length > 0
+        ? snap.displayed.cards.map((c) => `${c.rank}${SUIT_UNICODE[c.suit]}`).join(" ")
+        : snap.displayed.config.showFoldedBacks
+          ? "Card Backs"
+          : "Hidden";
 
   const delayPart = `${snap.displayed.config.delaySec}s delay`;
   let queuePart = "";
