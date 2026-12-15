@@ -105,15 +105,14 @@ export function parseImageBase64Payload(imageBase64: string): {
 
 function buildPokerPrompt(maxCards: number, hint?: string): string {
   const lines = [
-    `Inspect this poker table camera crop and read up to ${maxCards} playing cards if their corner rank and suit are legible.`,
-    '1. In "notes": describe strictly what is visible — state whether you see an empty table, face-down card backs only, or face-up card corners. If face-up card corners are visible, scan LEFT to RIGHT and describe EVERY visible card corner (ink color, rank text, suit shape).',
-    '2. Set "readableCardFaces" to true ONLY if at least one physical playing card face corner (rank + suit pip) is clearly visible and legible; false if only card backs, hands, or background objects are visible.',
-    '3. Populate "cards" from left to right matching "notes":',
-    '- If "readableCardFaces" is false, "cards" MUST be []. Never invent or guess unseen cards.',
-    `- If multiple overlapping/fanned card faces are visible side-by-side (up to ${maxCards}), include EVERY readable card in "cards" (do not stop after the first card).`,
-    '- Suit pips directly below the rank: clubs have 3 rounded lobes (black), spades are a pointed leaf with stem (black), diamonds are a 4-point diamond (red), hearts have 2 rounded top lobes (red).',
-    '- Check two-digit 10 vs single digits, J vs Q vs K, 6 vs 9, and 3 vs 8.',
-    "- confidence must be between 0.0 and 1.0 (not 0..100).",
+    `Inspect this poker peel-zone crop and identify up to ${maxCards} playing cards if their corner rank and suit are legible.`,
+    '1. In "notes": write a short sentence stating whether you see only face-down backs/empty table, or describe BOTH the left card and right card corners from left to right with each card ink color (black or red), rank, and suit shape.',
+    '2. Set "readableCardFaces" to true ONLY if at least one playing card face corner (rank and suit) is legible; false if only card backs, hands, or empty table are visible.',
+    '3. Populate "cards" from left to right matching every readable card in "notes" (include both cards if 2 fanned cards are visible):',
+    '- If "readableCardFaces" is false, "cards" MUST be [].',
+    "- clubs = black 3-lobed clover; spades = black pointed leaf with stem; diamonds = red 4-point diamond; hearts = red rounded top lobes.",
+    "- Check 10 vs single digits, J vs Q vs K, 6 vs 9, 3 vs 8.",
+    "- confidence must be between 0.0 and 1.0.",
     "- boxNorm (optional): [x0, y0, x1, y1] normalized 0.0..1.0 around each card corner, or null.",
   ];
   if (hint?.trim()) {
@@ -288,7 +287,7 @@ async function callOllama(
         stream: false,
         keep_alive: "30m",
         format,
-        options: { temperature: 0, num_ctx: 2048, num_predict: 180 },
+        options: { temperature: 0, num_ctx: 2048, num_predict: 160 },
         messages: [
           {
             role: "user",
