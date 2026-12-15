@@ -105,3 +105,18 @@ npm test
 - **Version 2 (Broadcast Backend + OBS Overlay)**:
   - Attach `ws` WebSockets directly to the existing Express HTTP server (`hole_cards_detected`, `hand_reset`).
   - Add configurable stream-delay queue + `/overlay` OBS Browser Source route.
+
+---
+
+## OAuth 2.0 Authentication & Private OBS Overlays
+
+Set either or both OAuth providers (`SESSION_SECRET` + Google and/or GitHub credentials) in your environment (or Render Dashboard → **Environment**):
+
+- `SESSION_SECRET`: Random 32+ character string used to sign `HttpOnly` session cookies and OBS overlay tokens (auto-generated on Render via `render.yaml`).
+- **Google OAuth**: `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`  
+  Authorized redirect URI: `https://<your-domain>/auth/callback/google`
+- **GitHub OAuth**: `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`  
+  Authorization callback URL: `https://<your-domain>/auth/callback/github`
+- **Optional allowlist**: `ALLOWED_EMAILS` and/or `ALLOWED_GITHUB_USERS` (comma-separated). Leave blank to allow any signed-in user.
+
+When OAuth is enabled, `/` and all camera/AI APIs require sign-in, while OBS connects without browser cookies using the per-user signed `obsToken` included in **Copy OBS URL**.

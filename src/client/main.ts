@@ -129,6 +129,10 @@ function saveSettings(): void {
 const camerasCountReadout = document.getElementById("camerasCountReadout") as HTMLSpanElement;
 const aiMsReadout = document.getElementById("aiMsReadout") as HTMLSpanElement;
 const providerReadout = document.getElementById("providerReadout") as HTMLSpanElement;
+const authUserPill = document.getElementById("authUserPill") as HTMLDivElement;
+const authAvatarImg = document.getElementById("authAvatarImg") as HTMLImageElement;
+const authUserName = document.getElementById("authUserName") as HTMLSpanElement;
+const logoutBtn = document.getElementById("logoutBtn") as HTMLButtonElement;
 
 const allowCamerasBtn = document.getElementById("allowCamerasBtn") as HTMLButtonElement;
 const enableAllCamsBtn = document.getElementById("enableAllCamsBtn") as HTMLButtonElement;
@@ -175,21 +179,65 @@ let cvRecognizer: CardRecognizer | null = null;
 let serverConfig: VlmConfigSummary | null = null;
 let discoveredCameras: DiscoveredCamera[] = [];
 const activeSessions = new Map<string, BrowserCameraSession>();
+interface AuthUserInfo {
+  id: string;
+  provider: string;
+  name: string;
+  email?: string;
+  avatarUrl?: string;
+  defaultTableId: string;
+}
+
 let obsEs: EventSource | null = null;
 let latestOverlaySnap: OverlayControlSnapshot | null = null;
 let obsCountdownTimer: number | null = null;
+let authEnabled = false;
+let currentObsToken = "";
+let currentUser: AuthUserInfo | null = null;
 
 function buildOverlayUrl(): string {
   const table = settings.tableId.trim() || "default";
-  return `${window.location.origin}/overlay?table=${encodeURIComponent(table)}`;
+  const sp = new URLSearchParams({ table });
+  if (currentObsToken) {
+    sp.set("obsToken", currentObsToken);
+  }
+  return `${window.location.origin}/overlay?${sp.toString()}`;
 }
 
 function updateOverlayLinks(): void {
   const url = buildOverlayUrl();
-  openObsPreviewLink.href = `/overlay?table=${encodeURIComponent(settings.tableId.trim() || "default")}`;
+  const parsed = new URL(url);
+  openObsPreviewLink.href = `${parsed.pathname}${parsed.search}`;
   if (!obsCopyHint.textContent?.startsWith("Copied:")) {
     obsCopyHint.textContent = `OBS Browser Source: ${url}`;
     obsCopyHint.className = "cal-status";
+  }
+}
+
+async function refreshObsToken(): Promise<boolean> {
+  try {
+    const res = await fetch(
+      `/api/overlay/token?table=${encodeURIComponent(settings.tableId.trim() || "default")}`
+    );
+    if (res.status === 401) {
+      window.location.href = "/login";
+      return false;
+    }
+    const json = (await res.json()) as { tableId?: string; obsToken?: string; error?: string };
+    if (!res.ok) {
+      obsCopyHint.textContent = json.error || "Unable to authorize Table ID";
+      obsCopyHint.className = "cal-status error";
+      return false;
+    }
+    if (json.tableId) {
+      settings.tableId = json.tableId;
+      tableIdInput.value = json.tableId;
+    }
+    currentObsToken = json.obsToken ?? "";
+    updateOverlayLinks();
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -767,26 +815,53 @@ imageInput.addEventListener("change", () => {
   reader.readAsDataURL(file);
 });
 
+function makeScopedRoomId(): string {
+  const rand = makeRoomId().slice(4);
+  if (currentUser?.defaultTableId) {
+    return `${currentUser.defaultTableId.slice(0, 10)}_${rand.slice(0, 4)}`;
+  }
+  return `tbl_${rand}`;
+}
+
 tableIdInput.addEventListener("change", () => {
-  const cleaned = tableIdInput.value.trim().replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
-  settings.tableId = cleaned || makeRoomId();
-  tableIdInput.value = settings.tableId;
-  saveSettings();
-  updateOverlayLinks();
-  reconnectOverlayStream();
-  void syncOverlayConfigToServer();
-  void syncActiveSeatsToOverlay();
+  void (async () => {
+    const prev = settings.tableId;
+    const cleaned = tableIdInput.value.trim().replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
+    settings.tableId = cleaned || makeScopedRoomId();
+    const ok = await refreshObsToken();
+    if (!ok) {
+      settings.tableId = prev;
+      tableIdInput.value = prev;
+      return;
+    }
+    saveSettings();
+    reconnectOverlayStream();
+    await syncOverlayConfigToServer();
+    await syncActiveSeatsToOverlay();
+  })();
 });
 
 newTableBtn.addEventListener("click", () => {
-  settings.tableId = makeRoomId();
-  tableIdInput.value = settings.tableId;
-  obsCopyHint.textContent = "";
-  saveSettings();
-  updateOverlayLinks();
-  reconnectOverlayStream();
-  void syncOverlayConfigToServer();
-  void syncActiveSeatsToOverlay();
+  void (async () => {
+    settings.tableId = makeScopedRoomId();
+    tableIdInput.value = settings.tableId;
+    obsCopyHint.textContent = "";
+    await refreshObsToken();
+    saveSettings();
+    reconnectOverlayStream();
+    await syncOverlayConfigToServer();
+    await syncActiveSeatsToOverlay();
+  })();
+});
+
+logoutBtn.addEventListener("click", () => {
+  void (async () => {
+    for (const s of activeSessions.values()) {
+      s.stop();
+    }
+    await fetch("/auth/logout", { method: "POST" });
+    window.location.href = "/login";
+  })();
 });
 
 clearObsBtn.addEventListener("click", () => {
@@ -912,6 +987,40 @@ motionSensitivityEl.addEventListener("change", () => {
 
 // Boot
 void (async () => {
+  try {
+    const meRes = await fetch("/api/auth/me");
+    if (meRes.status === 401) {
+      window.location.href = "/login";
+      return;
+    }
+    if (meRes.ok) {
+      const me = (await meRes.json()) as {
+        authEnabled?: boolean;
+        user?: AuthUserInfo | null;
+      };
+      authEnabled = Boolean(me.authEnabled);
+      const user = me.user ?? null;
+      currentUser = user;
+      if (authEnabled && user) {
+        authUserPill.hidden = false;
+        authUserName.textContent = `${user.name} (${user.provider})`;
+        if (user.avatarUrl) {
+          authAvatarImg.src = user.avatarUrl;
+          authAvatarImg.hidden = false;
+        }
+        const urlTable = new URLSearchParams(window.location.search).get("table")?.trim();
+        const userBoundKey = `poker-stream:user-table:${user.id}`;
+        if (!urlTable && !localStorage.getItem(userBoundKey)) {
+          settings.tableId = user.defaultTableId;
+          localStorage.setItem(userBoundKey, settings.tableId);
+          saveSettings();
+        }
+      }
+    }
+  } catch {
+    // Allow offline boot fallback check below
+  }
+
   tableIdInput.value = settings.tableId;
   autoSettleEl.checked = settings.autoSettle;
   cardGateEl.checked = settings.cardGate;
@@ -923,6 +1032,7 @@ void (async () => {
   obsShowBacksEl.checked = settings.obsConfig.showFoldedBacks;
   motionSensitivityEl.value = settings.sensitivity;
   rememberKeyEl.checked = settings.rememberKey;
+  await refreshObsToken();
   updateOverlayLinks();
 
   try {

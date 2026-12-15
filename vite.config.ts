@@ -37,6 +37,12 @@ export default defineConfig({
         timeout: 300_000,
         proxyTimeout: 300_000,
       },
+      "/auth": {
+        target: "http://127.0.0.1:3000",
+      },
+      "/login": {
+        target: "http://127.0.0.1:3000",
+      },
     },
   },
 });

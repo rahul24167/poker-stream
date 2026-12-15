@@ -621,3 +621,22 @@ input[type="number"] {
 .seat-mini .face {
   font-size: 18px;
 }
+
+.auth-user-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 6px 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: #161f30;
+  color: var(--text);
+  font-size: 12px;
+}
+
+.auth-avatar {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  object-fit: cover;
+}

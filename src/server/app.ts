@@ -1,11 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
-import express, { type Express, type Response } from "express";
+import express, { type Express, type Request, type Response } from "express";
 import { createDefaultConfig } from "../cv/config.js";
 import { analyzeFrame } from "../cv/pipeline.js";
 import { CardRecognizer } from "../cv/recognizer.js";
 import { TemplateLibrary } from "../cv/templates.js";
 import type { Suit } from "../cv/types.js";
+import { OAuthAuthManager, type OAuthSessionUser } from "./auth.js";
 import { decodeImageBuffer } from "./imageIo.js";
 import { OverlayHub, sanitizeOverlayCards } from "./overlayHub.js";
 import { DiskTemplateStore } from "./templateStore.js";
@@ -37,6 +38,7 @@ export interface AppOptions {
   staticDir?: string;
   vlmOptions?: VlmClientOptions;
   overlayHub?: OverlayHub;
+  authManager?: OAuthAuthManager;
 }
 
 export function createApp(options: AppOptions = {}): Express {
@@ -48,16 +50,17 @@ export function createApp(options: AppOptions = {}): Express {
   const store = new DiskTemplateStore(templatesRoot);
   const library = new TemplateLibrary(cfg.recognizer, store.loadPayload());
   const recognizer = new CardRecognizer(cfg.recognizer, library, cfg.detector);
+  const auth =
+    options.authManager ??
+    new OAuthAuthManager({
+      env: options.vlmOptions?.env,
+      fetchFn: options.vlmOptions?.fetchFn,
+    });
   const primaryOverlayHub = options.overlayHub ?? new OverlayHub();
   const tableHubs = new Map<string, OverlayHub>([["default", primaryOverlayHub]]);
-  const normalizeTableId = (raw: unknown): string => {
-    if (typeof raw !== "string") return "default";
-    const cleaned = raw.trim().replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
-    if (!cleaned || cleaned === "table_01") return "default";
-    return cleaned;
-  };
+  const tableOwners = new Map<string, string>();
   const getOverlayHub = (rawTableId?: unknown): OverlayHub => {
-    const key = normalizeTableId(rawTableId);
+    const key = auth.normalizeTableId(rawTableId);
     let hub = tableHubs.get(key);
     if (!hub) {
       hub = new OverlayHub();
@@ -65,16 +68,129 @@ export function createApp(options: AppOptions = {}): Express {
     }
     return hub;
   };
+  const requireApiUser = (req: Request, res: Response): OAuthSessionUser | null | false => {
+    if (!auth.isEnabled()) return null;
+    const user = auth.getSessionUser(req);
+    if (!user) {
+      res.status(401).json({ error: "Authentication required", authEnabled: true, loginUrl: "/login" });
+      return false;
+    }
+    return user;
+  };
+  const authorizeTableMutation = (
+    req: Request,
+    res: Response,
+    rawTableId?: unknown
+  ): { key: string; user: OAuthSessionUser | null } | null => {
+    const user = requireApiUser(req, res);
+    if (user === false) return null;
+    let key = auth.normalizeTableId(rawTableId);
+    if (user) {
+      if (key === "default") {
+        key = user.defaultTableId;
+      }
+      const existingOwner = tableOwners.get(key);
+      if (existingOwner && existingOwner !== user.id) {
+        res.status(403).json({ error: "This table ID belongs to another account" });
+        return null;
+      }
+      tableOwners.set(key, user.id);
+    }
+    return { key, user };
+  };
+  const authorizeOverlayRead = (
+    req: Request,
+    res: Response,
+    asHtml = false
+  ): { key: string } | null => {
+    const rawTable = req.query.table;
+    if (!auth.isEnabled()) {
+      return { key: auth.normalizeTableId(rawTable) };
+    }
+    const requestedKey = auth.normalizeTableId(rawTable);
+    const obsToken = typeof req.query.obsToken === "string" ? req.query.obsToken : "";
+    if (typeof rawTable === "string" && rawTable.trim() && obsToken && auth.verifyObsToken(requestedKey, obsToken)) {
+      return { key: requestedKey };
+    }
+    const user = auth.getSessionUser(req);
+    if (user) {
+      const effectiveKey = requestedKey === "default" ? user.defaultTableId : requestedKey;
+      const existingOwner = tableOwners.get(effectiveKey);
+      if (!existingOwner || existingOwner === user.id) {
+        return { key: effectiveKey };
+      }
+      if (asHtml) {
+        res.status(403).send("This table belongs to another account.");
+      } else {
+        res.status(403).json({ error: "This table belongs to another account" });
+      }
+      return null;
+    }
+    if (asHtml) {
+      res
+        .status(401)
+        .send(
+          `<!doctype html><html><body style="background:#0b0f17;color:#e6edf3;font-family:sans-serif;display:grid;place-items:center;min-height:100vh;margin:0"><div style="padding:24px;border:1px solid #263142;border-radius:10px;background:#131a26">Invalid or missing OBS overlay token. Copy the full OBS URL from your authenticated dashboard.</div></body></html>`
+        );
+    } else {
+      res.status(401).json({ error: "Valid OAuth session or obsToken required", loginUrl: "/login" });
+    }
+    return null;
+  };
   const recentRecognitionEvents: Array<Record<string, unknown>> = [];
 
   const app = express();
   app.set("trust proxy", 1);
   app.use(express.json({ limit: "15mb" }));
 
+  app.get("/login", (req, res) => {
+    if (auth.isEnabled() && auth.getSessionUser(req)) {
+      res.redirect("/");
+      return;
+    }
+    res.type("html").send(auth.renderLoginPage(req));
+  });
+
+  app.get("/auth/login/google", (req, res) => {
+    auth.startLogin("google", req, res);
+  });
+
+  app.get("/auth/login/github", (req, res) => {
+    auth.startLogin("github", req, res);
+  });
+
+  app.get("/auth/callback/google", (req, res) => {
+    void auth.handleCallback("google", req, res);
+  });
+
+  app.get("/auth/callback/github", (req, res) => {
+    void auth.handleCallback("github", req, res);
+  });
+
+  app.post("/auth/logout", (req, res) => {
+    auth.clearSessionCookie(res, req);
+    res.json({ ok: true });
+  });
+
+  app.get("/api/auth/me", (req, res) => {
+    const enabled = auth.isEnabled();
+    if (!enabled) {
+      res.json({ authEnabled: false, user: null, providers: auth.enabledProviders() });
+      return;
+    }
+    const user = auth.getSessionUser(req);
+    if (!user) {
+      res.status(401).json({ error: "Authentication required", authEnabled: true, loginUrl: "/login" });
+      return;
+    }
+    res.json({ authEnabled: true, user, providers: auth.enabledProviders() });
+  });
+
   app.get("/api/health", (_req, res) => {
     res.json({
       ok: true,
       version: "0.1.0",
+      authEnabled: auth.isEnabled(),
       templates: {
         calibratedRanks: library.calibratedRanks,
         calibratedSuits: library.calibratedSuits,
@@ -85,11 +201,14 @@ export function createApp(options: AppOptions = {}): Express {
     });
   });
 
-  app.get("/api/vlm/config", (_req, res) => {
+  app.get("/api/vlm/config", (req, res) => {
+    if (requireApiUser(req, res) === false) return;
     res.json(getVlmConfigSummary(options.vlmOptions?.env));
   });
 
   app.post("/api/vlm/identify", async (req, res) => {
+    const authCtx = authorizeTableMutation(req, res, req.body?.tableId ?? req.query.table);
+    if (!authCtx) return;
     const controller = new AbortController();
     const onClose = () => {
       if (!res.writableEnded) {
@@ -134,7 +253,7 @@ export function createApp(options: AppOptions = {}): Express {
       );
 
       if (publishToOverlay === true) {
-        const hub = getOverlayHub(tableId ?? req.query.table);
+        const hub = getOverlayHub(authCtx.key);
         if (result.cards.length > 0) {
           hub.publishCards(result.cards);
         } else {
@@ -154,15 +273,24 @@ export function createApp(options: AppOptions = {}): Express {
   });
 
   app.get("/api/recognition/events", (req, res) => {
+    const user = requireApiUser(req, res);
+    if (user === false) return;
     const filterTable = typeof req.query.table === "string" ? req.query.table.trim() : "";
-    if (!filterTable) {
-      res.json(recentRecognitionEvents);
-      return;
-    }
-    res.json(recentRecognitionEvents.filter((evt) => evt.table_id === filterTable));
+    const filtered = recentRecognitionEvents.filter((evt) => {
+      if (user && evt.owner_id !== user.id) return false;
+      if (filterTable && evt.table_id !== filterTable) return false;
+      return true;
+    });
+    res.json(filtered);
   });
 
   app.post("/api/recognition/events", async (req, res) => {
+    const authCtx = authorizeTableMutation(
+      req,
+      res,
+      req.body?.table_id ?? req.body?.tableId ?? req.query.table
+    );
+    if (!authCtx) return;
     const controller = new AbortController();
     const onClose = () => {
       if (!res.writableEnded) {
@@ -230,7 +358,7 @@ export function createApp(options: AppOptions = {}): Express {
           : resolvedSeatId;
 
       if (publishToOverlay === true && result.cards.length > 0) {
-        const hub = getOverlayHub(table_id ?? req.query.table);
+        const hub = getOverlayHub(authCtx.key);
         hub.publishSeatCards({
           seatId: resolvedSeatId,
           cameraId: resolvedCameraId,
@@ -241,7 +369,8 @@ export function createApp(options: AppOptions = {}): Express {
 
       const record = {
         event_id: eventId,
-        table_id: typeof table_id === "string" ? table_id : "table_01",
+        table_id: typeof table_id === "string" ? table_id : authCtx.key,
+        ...(authCtx.user ? { owner_id: authCtx.user.id } : {}),
         seat_id: resolvedSeatId,
         camera_id: resolvedCameraId,
         timestamp: typeof timestamp === "string" ? timestamp : new Date().toISOString(),
@@ -268,23 +397,38 @@ export function createApp(options: AppOptions = {}): Express {
     }
   });
 
+  app.get("/api/overlay/token", (req, res) => {
+    const authCtx = authorizeTableMutation(req, res, req.query.table);
+    if (!authCtx) return;
+    res.json({
+      tableId: authCtx.key,
+      obsToken: auth.isEnabled() ? auth.signObsToken(authCtx.key) : "",
+    });
+  });
+
   app.get("/api/overlay/state", (req, res) => {
-    res.json(getOverlayHub(req.query.table).getSnapshot());
+    const access = authorizeOverlayRead(req, res, false);
+    if (!access) return;
+    res.json(getOverlayHub(access.key).getSnapshot());
   });
 
   app.get("/api/overlay/stream", (req, res) => {
+    const access = authorizeOverlayRead(req, res, false);
+    if (!access) return;
     const role = req.query.role === "control" ? "control" : "obs";
-    const detach = getOverlayHub(req.query.table).addSseClient(res, role);
+    const detach = getOverlayHub(access.key).addSseClient(res, role);
     req.on("close", detach);
   });
 
   app.post("/api/overlay/publish", (req, res) => {
     const { cards, immediate, seatId, cameraId, playerName, tableId } = req.body ?? {};
+    const authCtx = authorizeTableMutation(req, res, tableId ?? req.query.table);
+    if (!authCtx) return;
     if (!Array.isArray(cards)) {
       res.status(400).json({ error: "Expected { cards: [...] } in request body" });
       return;
     }
-    const hub = getOverlayHub(tableId ?? req.query.table);
+    const hub = getOverlayHub(authCtx.key);
     const sanitized = sanitizeOverlayCards(cards);
     const hasSeat = typeof seatId === "string" && seatId.trim().length > 0;
     const snapshot =
@@ -303,12 +447,14 @@ export function createApp(options: AppOptions = {}): Express {
   });
 
   app.post("/api/overlay/seats", (req, res) => {
+    const authCtx = authorizeTableMutation(req, res, req.body?.tableId ?? req.query.table);
+    if (!authCtx) return;
     const rawSeats = req.body?.seats;
     if (!Array.isArray(rawSeats)) {
       res.status(400).json({ error: "Expected { seats: [...] } in request body" });
       return;
     }
-    const hub = getOverlayHub(req.body?.tableId ?? req.query.table);
+    const hub = getOverlayHub(authCtx.key);
     const normalized = rawSeats
       .filter((s: unknown): s is Record<string, unknown> => Boolean(s && typeof s === "object"))
       .map((s) => ({
@@ -329,7 +475,9 @@ export function createApp(options: AppOptions = {}): Express {
 
   app.post("/api/overlay/reset", (req, res) => {
     const { immediate, seatId, tableId } = req.body ?? {};
-    const hub = getOverlayHub(tableId ?? req.query.table);
+    const authCtx = authorizeTableMutation(req, res, tableId ?? req.query.table);
+    if (!authCtx) return;
+    const hub = getOverlayHub(authCtx.key);
     res.json(
       hub.resetHand(
         Boolean(immediate),
@@ -339,19 +487,23 @@ export function createApp(options: AppOptions = {}): Express {
   });
 
   app.post("/api/overlay/config", (req, res) => {
+    const authCtx = authorizeTableMutation(req, res, req.body?.tableId ?? req.query.table);
+    if (!authCtx) return;
     if (!req.body || typeof req.body !== "object") {
       res.status(400).json({ error: "Expected JSON config object" });
       return;
     }
-    const hub = getOverlayHub(req.body?.tableId ?? req.query.table);
+    const hub = getOverlayHub(authCtx.key);
     res.json(hub.updateConfig(req.body));
   });
 
-  app.get("/api/templates", (_req, res) => {
+  app.get("/api/templates", (req, res) => {
+    if (requireApiUser(req, res) === false) return;
     res.json(store.loadPayload());
   });
 
   app.post("/api/templates/calibrate", (req, res) => {
+    if (requireApiUser(req, res) === false) return;
     try {
       const { cardCode, rankMask, suitMask } = req.body ?? {};
       if (
@@ -377,7 +529,8 @@ export function createApp(options: AppOptions = {}): Express {
     }
   });
 
-  app.delete("/api/templates/deck", (_req, res) => {
+  app.delete("/api/templates/deck", (req, res) => {
+    if (requireApiUser(req, res) === false) return;
     store.clearDeckTemplates();
     const payload = store.loadPayload();
     library.loadFromPayload(payload);
@@ -385,6 +538,7 @@ export function createApp(options: AppOptions = {}): Express {
   });
 
   app.post("/api/detect-frame", (req, res) => {
+    if (requireApiUser(req, res) === false) return;
     try {
       const { imageBase64 } = req.body ?? {};
       if (typeof imageBase64 !== "string" || imageBase64.length === 0) {
@@ -422,15 +576,33 @@ export function createApp(options: AppOptions = {}): Express {
 
   if (fs.existsSync(staticDir)) {
     const overlayHtml = path.join(staticDir, "overlay.html");
-    app.get("/overlay", (_req, res) => {
+    app.get("/overlay", (req, res) => {
+      if (!authorizeOverlayRead(req, res, true)) return;
       if (fs.existsSync(overlayHtml)) {
         res.sendFile(overlayHtml);
       } else {
         res.status(404).send("Overlay page not built yet");
       }
     });
+    app.use((req, res, next) => {
+      if (
+        (req.path === "/" || req.path === "/index.html") &&
+        auth.isEnabled() &&
+        !auth.getSessionUser(req)
+      ) {
+        const rt = req.originalUrl && req.originalUrl !== "/" ? `?returnTo=${encodeURIComponent(req.originalUrl)}` : "";
+        res.redirect(`/login${rt}`);
+        return;
+      }
+      next();
+    });
     app.use(express.static(staticDir));
-    app.get("/{*splat}", (_req, res) => {
+    app.get("/{*splat}", (req, res) => {
+      if (auth.isEnabled() && !auth.getSessionUser(req)) {
+        const rt = req.originalUrl ? `?returnTo=${encodeURIComponent(req.originalUrl)}` : "";
+        res.redirect(`/login${rt}`);
+        return;
+      }
       res.sendFile(path.join(staticDir, "index.html"));
     });
   }

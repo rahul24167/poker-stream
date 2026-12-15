@@ -60,6 +60,7 @@ function parseDemoCards(demoParam: string | null): OverlayCard[] | null {
 
 const params = new URLSearchParams(window.location.search);
 const tableParam = params.get("table")?.trim() || "";
+const obsTokenParam = params.get("obsToken")?.trim() || "";
 const posParam = params.get("pos") as OverlayPosition | null;
 const nameParam = params.has("name") ? params.get("name") : null;
 const scaleParam = params.has("scale") ? Number(params.get("scale")) : null;
@@ -230,6 +231,9 @@ function buildTableQuery(extra?: string): string {
   }
   if (tableParam) {
     sp.set("table", tableParam);
+  }
+  if (obsTokenParam) {
+    sp.set("obsToken", obsTokenParam);
   }
   const qs = sp.toString();
   return qs ? `?${qs}` : "";
