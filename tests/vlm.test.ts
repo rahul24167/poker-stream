@@ -153,8 +153,11 @@ describe("PeelMotionDetector", () => {
     expect(det.update(base, null, 750)).toMatchObject({ state: "settling", shouldTrigger: false });
     // Elapsed 400ms >= 300ms, but busy (canTrigger=false): must stay settling without dropping trigger
     expect(det.update(base, null, 1100, false)).toMatchObject({ state: "settling", shouldTrigger: false });
-    // Once canTrigger becomes true, trigger fires immediately
-    expect(det.update(base, null, 1150, true)).toMatchObject({ state: "settled", shouldTrigger: true });
+    // Single deadband micro-tremor frame must not wipe settling progress
+    const tremor = makeSolidFrame(80, 60, 43); // MAD = 3 (in deadband 2..4)
+    expect(det.update(tremor, null, 1125, false)).toMatchObject({ state: "settling", shouldTrigger: false });
+    // Once canTrigger becomes true and stillness resumes, trigger fires immediately
+    expect(det.update(tremor, null, 1150, true)).toMatchObject({ state: "settled", shouldTrigger: true });
   });
 });
 

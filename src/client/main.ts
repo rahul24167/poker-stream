@@ -111,6 +111,8 @@ let lastCards: VlmCardResult[] = [];
 let lastCardRoi: Box | null = null;
 let bestSettleFrame: { width: number; height: number; data: Uint8ClampedArray } | null = null;
 let bestSettleMad = Infinity;
+let prevMotionFrame: { width: number; height: number; data: Uint8ClampedArray } | null = null;
+let lastMotionEvalMs = -Infinity;
 let latestOverlaySnap: OverlayControlSnapshot | null = null;
 let obsCountdownTimer: number | null = null;
 let lastMotionStep: MotionStepResult = {
@@ -179,26 +181,26 @@ function saveSettings(): void {
 
 function applyMotionSensitivity(level: "sensitive" | "balanced" | "strict"): void {
   if (level === "sensitive") {
-    motionDetector.cfg.motionStartMad = 2.8;
-    motionDetector.cfg.motionStopMad = 1.5;
-    motionDetector.cfg.minMotionFrames = 2;
-    motionDetector.cfg.settleFrames = 6;
-    motionDetector.cfg.settleMs = 300;
-    motionDetector.cfg.minCooldownMs = 3000;
+    motionDetector.cfg.motionStartMad = 1.8;
+    motionDetector.cfg.motionStopMad = 1.1;
+    motionDetector.cfg.minMotionFrames = 1;
+    motionDetector.cfg.settleFrames = 4;
+    motionDetector.cfg.settleMs = 280;
+    motionDetector.cfg.minCooldownMs = 2000;
   } else if (level === "strict") {
-    motionDetector.cfg.motionStartMad = 7.5;
-    motionDetector.cfg.motionStopMad = 3.0;
-    motionDetector.cfg.minMotionFrames = 3;
-    motionDetector.cfg.settleFrames = 10;
-    motionDetector.cfg.settleMs = 650;
-    motionDetector.cfg.minCooldownMs = 4000;
-  } else {
     motionDetector.cfg.motionStartMad = 4.5;
     motionDetector.cfg.motionStopMad = 2.2;
     motionDetector.cfg.minMotionFrames = 2;
-    motionDetector.cfg.settleFrames = 8;
-    motionDetector.cfg.settleMs = 450;
+    motionDetector.cfg.settleFrames = 7;
+    motionDetector.cfg.settleMs = 500;
     motionDetector.cfg.minCooldownMs = 3500;
+  } else {
+    motionDetector.cfg.motionStartMad = 3.0;
+    motionDetector.cfg.motionStopMad = 2.0;
+    motionDetector.cfg.minMotionFrames = 2;
+    motionDetector.cfg.settleFrames = 5;
+    motionDetector.cfg.settleMs = 350;
+    motionDetector.cfg.minCooldownMs = 2500;
   }
 }
 
@@ -608,6 +610,25 @@ async function identifyCurrentFrame(
   }
 }
 
+function isDuplicateVideoFrame(
+  prev: { width: number; height: number; data: Uint8ClampedArray } | null,
+  curr: { width: number; height: number; data: Uint8ClampedArray }
+): boolean {
+  if (!prev || prev.width !== curr.width || prev.height !== curr.height) return false;
+  const len = curr.data.length;
+  const step = Math.max(4, Math.floor(len / 256) & ~3);
+  for (let i = 0; i < len; i += step) {
+    if (
+      prev.data[i] !== curr.data[i] ||
+      prev.data[i + 1] !== curr.data[i + 1] ||
+      prev.data[i + 2] !== curr.data[i + 2]
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function liveLoop(): void {
   if (activeStream && !isFrozen && videoEl.readyState >= 2) {
     const vw = videoEl.videoWidth;
@@ -631,23 +652,37 @@ function liveLoop(): void {
         fpsReadout.textContent = `FPS: ${smoothedFps.toFixed(1)}`;
       }
 
-      lastMotionStep = motionDetector.update(lastFrameRgba, settings.roiNorm, now, !isIdentifying);
-      if (lastMotionStep.state === "moving" || lastMotionStep.state === "idle") {
-        bestSettleFrame = null;
-        bestSettleMad = Infinity;
-      } else if (
-        (lastMotionStep.state === "settling" || lastMotionStep.shouldTrigger) &&
-        lastMotionStep.mad <= bestSettleMad
-      ) {
-        bestSettleMad = lastMotionStep.mad;
-        bestSettleFrame = {
-          width: lastFrameRgba.width,
-          height: lastFrameRgba.height,
-          data: new Uint8ClampedArray(lastFrameRgba.data),
-        };
+      // Skip 60Hz rAF duplicates of the same buffered webcam frame so MAD=0 doesn't wipe motionFrames.
+      const isDup = isDuplicateVideoFrame(prevMotionFrame, lastFrameRgba);
+      if (!isDup || now - lastMotionEvalMs >= 120) {
+        lastMotionEvalMs = now;
+        if (!isDup) {
+          prevMotionFrame = {
+            width: lastFrameRgba.width,
+            height: lastFrameRgba.height,
+            data: new Uint8ClampedArray(lastFrameRgba.data),
+          };
+        }
+
+        lastMotionStep = motionDetector.update(lastFrameRgba, settings.roiNorm, now, !isIdentifying);
+        if (lastMotionStep.state === "moving" || lastMotionStep.state === "idle") {
+          bestSettleFrame = null;
+          bestSettleMad = Infinity;
+        } else if (
+          (lastMotionStep.state === "settling" || lastMotionStep.shouldTrigger) &&
+          lastMotionStep.mad <= bestSettleMad
+        ) {
+          bestSettleMad = lastMotionStep.mad;
+          bestSettleFrame = {
+            width: lastFrameRgba.width,
+            height: lastFrameRgba.height,
+            data: new Uint8ClampedArray(lastFrameRgba.data),
+          };
+        }
+
+        updateMotionUi(lastMotionStep);
       }
 
-      updateMotionUi(lastMotionStep);
       renderStageCanvas();
 
       if (settings.autoSettle && lastMotionStep.shouldTrigger && !isIdentifying) {
@@ -726,6 +761,8 @@ async function startCamera(): Promise<void> {
   emptyHint.classList.add("hidden");
   bestSettleFrame = null;
   bestSettleMad = Infinity;
+  prevMotionFrame = null;
+  lastMotionEvalMs = -Infinity;
   motionDetector.reset();
   if (rafId === null) rafId = requestAnimationFrame(liveLoop);
 }
@@ -742,6 +779,8 @@ function stopCamera(): void {
   videoEl.srcObject = null;
   bestSettleFrame = null;
   bestSettleMad = Infinity;
+  prevMotionFrame = null;
+  lastMotionEvalMs = -Infinity;
   toggleCameraBtn.textContent = "Start Camera";
   freezeBtn.disabled = true;
 }
@@ -758,6 +797,8 @@ function resetHandState(syncObs = true): void {
   lastCardRoi = null;
   bestSettleFrame = null;
   bestSettleMad = Infinity;
+  prevMotionFrame = null;
+  lastMotionEvalMs = -Infinity;
   motionDetector.reset();
   renderIdentifiedCards([]);
   setBadge("Idle", "idle");

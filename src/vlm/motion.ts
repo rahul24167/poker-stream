@@ -30,12 +30,12 @@ export interface MotionStepResult {
 
 export function createDefaultMotionConfig(): MotionConfig {
   return {
-    motionStartMad: 4.5,
-    motionStopMad: 2.2,
+    motionStartMad: 3.0,
+    motionStopMad: 2.0,
     minMotionFrames: 2,
-    settleFrames: 8,
-    settleMs: 450,
-    minCooldownMs: 3500,
+    settleFrames: 5,
+    settleMs: 350,
+    minCooldownMs: 2500,
     gridW: 48,
     gridH: 36,
   };
@@ -67,6 +67,7 @@ export class PeelMotionDetector {
   private prevRoiKey = "";
   private hadMotionSinceTrigger = false;
   private motionFrames = 0;
+  private deadbandFrames = 0;
   private stillFrames = 0;
   private settleStartMs: number | null = null;
   private lastTriggerMs = -Infinity;
@@ -79,6 +80,7 @@ export class PeelMotionDetector {
     this.prevRoiKey = "";
     this.hadMotionSinceTrigger = false;
     this.motionFrames = 0;
+    this.deadbandFrames = 0;
     this.stillFrames = 0;
     this.settleStartMs = null;
     this.lastTriggerMs = -Infinity;
@@ -118,6 +120,7 @@ export class PeelMotionDetector {
       this.prevRoiKey = roiKey;
       this.hadMotionSinceTrigger = false;
       this.motionFrames = 0;
+      this.deadbandFrames = 0;
       this.stillFrames = 0;
       this.settleStartMs = null;
       this.state = "idle";
@@ -143,6 +146,7 @@ export class PeelMotionDetector {
 
     if (mad >= this.cfg.motionStartMad) {
       this.motionFrames++;
+      this.deadbandFrames = 0;
       this.stillFrames = 0;
       this.settleStartMs = null;
       if (this.motionFrames >= minMotionFrames || mad >= this.cfg.motionStartMad * 1.8) {
@@ -150,6 +154,7 @@ export class PeelMotionDetector {
         this.state = "moving";
       }
     } else if (mad <= this.cfg.motionStopMad) {
+      this.deadbandFrames = 0;
       if (this.hadMotionSinceTrigger) {
         if (this.settleStartMs === null) {
           this.settleStartMs = nowMs;
@@ -164,6 +169,7 @@ export class PeelMotionDetector {
         ) {
           this.hadMotionSinceTrigger = false;
           this.motionFrames = 0;
+          this.stillFrames = 0;
           this.settleStartMs = null;
           this.lastTriggerMs = nowMs;
           this.state = "settled";
@@ -177,12 +183,18 @@ export class PeelMotionDetector {
         this.state = Number.isFinite(this.lastTriggerMs) ? "settled" : "idle";
       }
     } else if (this.hadMotionSinceTrigger) {
-      // Jitter inside deadband keeps waiting for clear stillness.
-      this.stillFrames = 0;
-      this.settleStartMs = null;
-      this.state = "moving";
+      // Allow 1 minor hand-tremor frame in the deadband without erasing settle progress.
+      this.deadbandFrames++;
+      if (this.deadbandFrames >= 2) {
+        this.stillFrames = 0;
+        this.settleStartMs = null;
+        this.state = "moving";
+      } else {
+        this.state = "settling";
+      }
     } else {
       this.motionFrames = 0;
+      this.deadbandFrames = 0;
     }
 
     return {
