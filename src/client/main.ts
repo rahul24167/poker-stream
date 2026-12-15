@@ -1,5 +1,13 @@
-import { SUIT_UNICODE } from "../cv/config.js";
-import type { Box } from "../cv/types.js";
+import { SUIT_UNICODE, createDefaultConfig } from "../cv/config.js";
+import { analyzeFrame } from "../cv/pipeline.js";
+import { CardRecognizer } from "../cv/recognizer.js";
+import { TemplateLibrary } from "../cv/templates.js";
+import type { Box, TemplatePayload } from "../cv/types.js";
+import {
+  CardCornerGate,
+  evaluateCvPredictions,
+  type CardGateStepResult,
+} from "../vlm/cardGate.js";
 import { PeelMotionDetector, computeRoiRect, type MotionStepResult } from "../vlm/motion.js";
 import {
   createDefaultOverlayConfig,
@@ -22,6 +30,7 @@ interface SavedSettings {
   baseUrls: Partial<Record<VlmProvider, string>>;
   roiNorm: [number, number, number, number] | null;
   autoSettle: boolean;
+  cardGate: boolean;
   autoSendObs: boolean;
   obsConfig: OverlayConfig;
   sensitivity: "sensitive" | "balanced" | "strict";
@@ -39,6 +48,7 @@ const resetHandBtn = document.getElementById("resetHandBtn") as HTMLButtonElemen
 const drawRoiBtn = document.getElementById("drawRoiBtn") as HTMLButtonElement;
 const clearRoiBtn = document.getElementById("clearRoiBtn") as HTMLButtonElement;
 const autoSettleEl = document.getElementById("autoSettleEl") as HTMLInputElement;
+const cardGateEl = document.getElementById("cardGateEl") as HTMLInputElement;
 
 const mainCanvas = document.getElementById("mainCanvas") as HTMLCanvasElement;
 const ctx = mainCanvas.getContext("2d", { willReadFrequently: true })!;
@@ -88,8 +98,13 @@ const workCanvas = document.createElement("canvas");
 const workCtx = workCanvas.getContext("2d", { willReadFrequently: true })!;
 const cropCanvas = document.createElement("canvas");
 const cropCtx = cropCanvas.getContext("2d")!;
+const cvCanvas = document.createElement("canvas");
+const cvCtx = cvCanvas.getContext("2d", { willReadFrequently: true })!;
 
+const cvCfg = createDefaultConfig();
+let cvRecognizer: CardRecognizer | null = null;
 const motionDetector = new PeelMotionDetector();
+const cardGate = new CardCornerGate();
 
 let serverConfig: VlmConfigSummary | null = null;
 let settings: SavedSettings = loadSettings();
@@ -113,6 +128,7 @@ let bestSettleFrame: { width: number; height: number; data: Uint8ClampedArray } 
 let bestSettleMad = Infinity;
 let prevMotionFrame: { width: number; height: number; data: Uint8ClampedArray } | null = null;
 let lastMotionEvalMs = -Infinity;
+let lastCvEvalMs = -Infinity;
 let latestOverlaySnap: OverlayControlSnapshot | null = null;
 let obsCountdownTimer: number | null = null;
 let lastMotionStep: MotionStepResult = {
@@ -121,6 +137,13 @@ let lastMotionStep: MotionStepResult = {
   stillFrames: 0,
   settleTarget: motionDetector.cfg.settleFrames,
   shouldTrigger: false,
+};
+let lastGateStep: CardGateStepResult = {
+  state: "watching",
+  shouldTrigger: false,
+  captureBest: false,
+  resetBest: false,
+  signal: { hasCorner: false, acceptedCount: 0, shapeCount: 0, maxConfidence: 0, score: 0 },
 };
 
 function loadSettings(): SavedSettings {
@@ -138,6 +161,7 @@ function loadSettings(): SavedSettings {
         baseUrls: parsed.baseUrls ?? {},
         roiNorm: Array.isArray(parsed.roiNorm) && parsed.roiNorm.length === 4 ? parsed.roiNorm : null,
         autoSettle: parsed.autoSettle ?? true,
+        cardGate: parsed.cardGate ?? true,
         autoSendObs: parsed.autoSendObs ?? true,
         obsConfig: { ...defaultObs, ...(parsed.obsConfig ?? {}) },
         sensitivity:
@@ -159,6 +183,7 @@ function loadSettings(): SavedSettings {
     baseUrls: {},
     roiNorm: null,
     autoSettle: true,
+    cardGate: true,
     autoSendObs: true,
     obsConfig: defaultObs,
     sensitivity: "balanced",
@@ -349,16 +374,35 @@ async function syncOverlayConfigToServer(): Promise<void> {
   }
 }
 
+function usingCardGate(): boolean {
+  return settings.autoSettle && settings.cardGate && cvRecognizer !== null;
+}
+
 function updateMotionUi(step: MotionStepResult): void {
   const pct = Math.min(100, Math.round((step.mad / 18) * 100));
   motionMeterBar.style.width = `${pct}%`;
   motionMeterBar.style.backgroundColor =
-    step.state === "moving"
+    usingCardGate() && lastGateStep.state === "bursting"
       ? "var(--amber)"
-      : step.state === "settling"
-        ? "var(--blue)"
-        : "var(--accent)";
+      : step.state === "moving"
+        ? "var(--amber)"
+        : step.state === "settling"
+          ? "var(--blue)"
+          : "var(--accent)";
   motionMadText.textContent = `MAD ${step.mad.toFixed(1)}`;
+
+  if (usingCardGate()) {
+    const corners = lastGateStep.signal.acceptedCount + lastGateStep.signal.shapeCount;
+    if (lastGateStep.state === "bursting") {
+      motionReadout.textContent = `Gate: Corner Seen (${corners})`;
+      if (!isIdentifying) setBadge("Card Lift Seen...", "moving");
+    } else if (lastGateStep.state === "cooldown") {
+      motionReadout.textContent = `Gate: Cooldown`;
+    } else {
+      motionReadout.textContent = `Gate: Watching`;
+    }
+    return;
+  }
 
   if (step.state === "moving") {
     motionReadout.textContent = `Motion: Moving`;
@@ -447,15 +491,22 @@ function renderStageCanvas(): void {
   }
 
   // Top-left live HUD pill
+  const gateActive = usingCardGate();
   const hudText = isIdentifying
     ? "AI: Reading cards..."
-    : lastCards.length > 0
-      ? `AI: ${lastCards.map((c) => `${c.rank}${SUIT_UNICODE[c.suit]}`).join("  ")}`
-      : lastMotionStep.state === "moving"
-        ? "PEEL MOTION DETECTED"
-        : lastMotionStep.state === "settling"
-          ? `SETTLING (${lastMotionStep.stillFrames}/${lastMotionStep.settleTarget})...`
-          : "AI READY (SET PEEL ZONE OR CLICK IDENTIFY)";
+    : gateActive && lastGateStep.state === "bursting"
+      ? "CARD LIFT SEEN · CAPTURING PEAK..."
+      : lastCards.length > 0
+        ? `AI: ${lastCards.map((c) => `${c.rank}${SUIT_UNICODE[c.suit]}`).join("  ")}`
+        : gateActive
+          ? settings.roiNorm
+            ? "WATCHING PEEL ZONE FOR CARD LIFT"
+            : "WATCHING FOR CARD LIFT (TIP: SET PEEL ZONE)"
+          : lastMotionStep.state === "moving"
+            ? "PEEL MOTION DETECTED"
+            : lastMotionStep.state === "settling"
+              ? `SETTLING (${lastMotionStep.stillFrames}/${lastMotionStep.settleTarget})...`
+              : "AI READY (SET PEEL ZONE OR CLICK IDENTIFY)";
 
   ctx.save();
   ctx.font = "bold 13px system-ui, sans-serif";
@@ -464,11 +515,13 @@ function renderStageCanvas(): void {
   ctx.fillRect(12, 12, hudW, 26);
   ctx.fillStyle = isIdentifying
     ? "#60a5fa"
-    : lastCards.length > 0
-      ? "#4ade80"
-      : lastMotionStep.state === "moving" || lastMotionStep.state === "settling"
-        ? "#fbbf24"
-        : "#cbd5e1";
+    : gateActive && lastGateStep.state === "bursting"
+      ? "#fbbf24"
+      : lastCards.length > 0
+        ? "#4ade80"
+        : !gateActive && (lastMotionStep.state === "moving" || lastMotionStep.state === "settling")
+          ? "#fbbf24"
+          : "#cbd5e1";
   ctx.fillText(hudText, 21, 30);
   ctx.restore();
 }
@@ -629,6 +682,30 @@ function isDuplicateVideoFrame(
   return true;
 }
 
+function evaluateCardGateOnFrame(
+  frame: { width: number; height: number; data: Uint8ClampedArray },
+  mad: number,
+  nowMs: number
+): CardGateStepResult {
+  if (!cvRecognizer) {
+    return lastGateStep;
+  }
+  const roi = computeRoiRect(frame.width, frame.height, settings.roiNorm);
+  const scale = Math.min(1, 560 / Math.max(roi.w, roi.h));
+  const outW = Math.max(32, Math.round(roi.w * scale));
+  const outH = Math.max(32, Math.round(roi.h * scale));
+
+  if (cvCanvas.width !== outW || cvCanvas.height !== outH) {
+    cvCanvas.width = outW;
+    cvCanvas.height = outH;
+  }
+  cvCtx.drawImage(workCanvas, roi.x, roi.y, roi.w, roi.h, 0, 0, outW, outH);
+  const imgData = cvCtx.getImageData(0, 0, outW, outH);
+  const res = analyzeFrame({ width: outW, height: outH, data: imgData.data }, cvCfg, cvRecognizer);
+  const signal = evaluateCvPredictions(res.predictions, mad);
+  return cardGate.update(signal, nowMs, !isIdentifying);
+}
+
 function liveLoop(): void {
   if (activeStream && !isFrozen && videoEl.readyState >= 2) {
     const vw = videoEl.videoWidth;
@@ -654,6 +731,7 @@ function liveLoop(): void {
 
       // Skip 60Hz rAF duplicates of the same buffered webcam frame so MAD=0 doesn't wipe motionFrames.
       const isDup = isDuplicateVideoFrame(prevMotionFrame, lastFrameRgba);
+      const gateMode = usingCardGate();
       if (!isDup || now - lastMotionEvalMs >= 120) {
         lastMotionEvalMs = now;
         if (!isDup) {
@@ -664,29 +742,59 @@ function liveLoop(): void {
           };
         }
 
-        lastMotionStep = motionDetector.update(lastFrameRgba, settings.roiNorm, now, !isIdentifying);
-        if (lastMotionStep.state === "moving" || lastMotionStep.state === "idle") {
+        lastMotionStep = motionDetector.update(
+          lastFrameRgba,
+          settings.roiNorm,
+          now,
+          !isIdentifying && !gateMode
+        );
+        if (!gateMode) {
+          if (lastMotionStep.state === "moving" || lastMotionStep.state === "idle") {
+            bestSettleFrame = null;
+            bestSettleMad = Infinity;
+          } else if (
+            (lastMotionStep.state === "settling" || lastMotionStep.shouldTrigger) &&
+            lastMotionStep.mad <= bestSettleMad
+          ) {
+            bestSettleMad = lastMotionStep.mad;
+            bestSettleFrame = {
+              width: lastFrameRgba.width,
+              height: lastFrameRgba.height,
+              data: new Uint8ClampedArray(lastFrameRgba.data),
+            };
+          }
+        }
+
+        updateMotionUi(lastMotionStep);
+      }
+
+      if (gateMode && now - lastCvEvalMs >= 140) {
+        lastCvEvalMs = now;
+        lastGateStep = evaluateCardGateOnFrame(lastFrameRgba, lastMotionStep.mad, now);
+        if (lastGateStep.resetBest) {
           bestSettleFrame = null;
           bestSettleMad = Infinity;
-        } else if (
-          (lastMotionStep.state === "settling" || lastMotionStep.shouldTrigger) &&
-          lastMotionStep.mad <= bestSettleMad
-        ) {
-          bestSettleMad = lastMotionStep.mad;
+        } else if (lastGateStep.captureBest) {
           bestSettleFrame = {
             width: lastFrameRgba.width,
             height: lastFrameRgba.height,
             data: new Uint8ClampedArray(lastFrameRgba.data),
           };
         }
-
         updateMotionUi(lastMotionStep);
       }
 
       renderStageCanvas();
 
-      if (settings.autoSettle && lastMotionStep.shouldTrigger && !isIdentifying) {
+      if (gateMode && lastGateStep.shouldTrigger && !isIdentifying) {
+        const peak = bestSettleFrame ?? lastFrameRgba;
+        lastGateStep = { ...lastGateStep, shouldTrigger: false };
+        bestSettleFrame = null;
+        bestSettleMad = Infinity;
+        void identifyCurrentFrame("peel settled", peak);
+      } else if (!gateMode && settings.autoSettle && lastMotionStep.shouldTrigger && !isIdentifying) {
         const sharpest = bestSettleFrame ?? lastFrameRgba;
+        lastMotionStep = { ...lastMotionStep, shouldTrigger: false };
         bestSettleFrame = null;
         bestSettleMad = Infinity;
         void identifyCurrentFrame("peel settled", sharpest);
@@ -763,7 +871,9 @@ async function startCamera(): Promise<void> {
   bestSettleMad = Infinity;
   prevMotionFrame = null;
   lastMotionEvalMs = -Infinity;
+  lastCvEvalMs = -Infinity;
   motionDetector.reset();
+  cardGate.reset();
   if (rafId === null) rafId = requestAnimationFrame(liveLoop);
 }
 
@@ -781,6 +891,8 @@ function stopCamera(): void {
   bestSettleMad = Infinity;
   prevMotionFrame = null;
   lastMotionEvalMs = -Infinity;
+  lastCvEvalMs = -Infinity;
+  cardGate.reset();
   toggleCameraBtn.textContent = "Start Camera";
   freezeBtn.disabled = true;
 }
@@ -799,7 +911,9 @@ function resetHandState(syncObs = true): void {
   bestSettleMad = Infinity;
   prevMotionFrame = null;
   lastMotionEvalMs = -Infinity;
+  lastCvEvalMs = -Infinity;
   motionDetector.reset();
+  cardGate.reset();
   renderIdentifiedCards([]);
   setBadge("Idle", "idle");
   aiStatusMsg.textContent = "Hand reset. Waiting for next card peel...";
@@ -854,6 +968,15 @@ resetHandBtn.addEventListener("click", () => {
 
 autoSettleEl.addEventListener("change", () => {
   settings.autoSettle = autoSettleEl.checked;
+  saveSettings();
+});
+
+cardGateEl.addEventListener("change", () => {
+  settings.cardGate = cardGateEl.checked;
+  bestSettleFrame = null;
+  bestSettleMad = Infinity;
+  cardGate.reset();
+  motionDetector.reset();
   saveSettings();
 });
 
@@ -1033,6 +1156,7 @@ obsShowBacksEl.addEventListener("change", readObsConfigFromInputs);
 // Boot
 void (async () => {
   autoSettleEl.checked = settings.autoSettle;
+  cardGateEl.checked = settings.cardGate;
   autoSendObsEl.checked = settings.autoSendObs;
   obsPlayerNameEl.value = settings.obsConfig.playerName;
   obsDelaySecEl.value = String(settings.obsConfig.delaySec);
@@ -1047,15 +1171,20 @@ void (async () => {
   applyMotionSensitivity(settings.sensitivity);
 
   try {
-    const res = await fetch("/api/vlm/config");
-    if (res.ok) {
-      serverConfig = (await res.json()) as VlmConfigSummary;
+    const [cfgRes, tplRes] = await Promise.all([fetch("/api/vlm/config"), fetch("/api/templates")]);
+    if (cfgRes.ok) {
+      serverConfig = (await cfgRes.json()) as VlmConfigSummary;
       if (!localStorage.getItem(STORAGE_KEY)) {
         settings.provider = serverConfig.defaultProvider;
       }
     }
+    if (tplRes.ok) {
+      const payload = (await tplRes.json()) as TemplatePayload;
+      const lib = new TemplateLibrary(cvCfg.recognizer, payload);
+      cvRecognizer = new CardRecognizer(cvCfg.recognizer, lib, cvCfg.detector);
+    }
   } catch {
-    // Ignore offline config fetch failure during initial boot
+    // Ignore offline config/template fetch failure during initial boot
   }
 
   await syncOverlayConfigToServer();

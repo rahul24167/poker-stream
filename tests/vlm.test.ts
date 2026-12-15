@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
+import type { CardPrediction } from "../src/cv/types.js";
 import { identifyCardsWithVlm, parseImageBase64Payload } from "../src/server/vlmClient.js";
+import { CardCornerGate, evaluateCvPredictions } from "../src/vlm/cardGate.js";
 import { PeelMotionDetector, computeRoiRect } from "../src/vlm/motion.js";
 import { parseAndNormalizeVlmResponse } from "../src/vlm/types.js";
 
@@ -158,6 +160,97 @@ describe("PeelMotionDetector", () => {
     expect(det.update(tremor, null, 1125, false)).toMatchObject({ state: "settling", shouldTrigger: false });
     // Once canTrigger becomes true and stillness resumes, trigger fires immediately
     expect(det.update(tremor, null, 1150, true)).toMatchObject({ state: "settled", shouldTrigger: true });
+  });
+});
+
+function makePred(
+  accepted: boolean,
+  rankScore: number,
+  suitScore: number,
+  confidence: number
+): CardPrediction {
+  return {
+    candidate: {
+      cornerBox: { x: 0, y: 0, w: 30, h: 60 },
+      rankBox: { x: 0, y: 0, w: 20, h: 30 },
+      suitBox: { x: 0, y: 32, w: 20, h: 24 },
+      rankMask: { width: 1, height: 1, data: new Uint8Array([255]) },
+      suitMask: { width: 1, height: 1, data: new Uint8Array([255]) },
+      isRed: false,
+      tiltDeg: 0,
+      combinedChromaRed: 0,
+      rankChromaRed: 0,
+      suitChromaRed: 0,
+    },
+    rank: "10",
+    suit: "diamonds",
+    rankScore,
+    suitScore,
+    confidence,
+    accepted,
+    rejectReason: accepted ? null : "low_rank_score",
+  };
+}
+
+describe("CardCornerGate", () => {
+  it("ignores face-down / low-score predictions and triggers on peak burst of lifted cards", () => {
+    const gate = new CardCornerGate({
+      burstWindowMs: 400,
+      cooldownMs: 2000,
+      minHitsToStart: 2,
+      clearFramesToRearm: 2,
+    });
+
+    const empty = evaluateCvPredictions([makePred(false, 0.38, 0.42, 0.4)], 8.0);
+    expect(empty.hasCorner).toBe(false);
+    expect(gate.update(empty, 100)).toMatchObject({ state: "watching", shouldTrigger: false });
+
+    // Immediate strong hit starts burst and captures best frame
+    const lift1 = evaluateCvPredictions([makePred(true, 0.85, 0.9, 0.87)], 4.0);
+    expect(gate.update(lift1, 200)).toMatchObject({
+      state: "bursting",
+      captureBest: true,
+      shouldTrigger: false,
+    });
+
+    // Higher-scoring 2-card frame during burst upgrades captured frame
+    const lift2 = evaluateCvPredictions(
+      [makePred(true, 0.88, 0.92, 0.9), makePred(true, 0.72, 0.75, 0.73)],
+      1.2
+    );
+    expect(gate.update(lift2, 350)).toMatchObject({
+      state: "bursting",
+      captureBest: true,
+      shouldTrigger: false,
+    });
+
+    // Burst window finishes at 600ms (200 + 400) -> fires once and enters cooldown
+    expect(gate.update(lift2, 620)).toMatchObject({ state: "cooldown", shouldTrigger: true });
+
+    // Holding cards up stays in cooldown; lowering for 2 checks after cooldown re-arms
+    expect(gate.update(lift2, 3000)).toMatchObject({ state: "cooldown", shouldTrigger: false });
+    expect(gate.update(empty, 3150)).toMatchObject({ state: "cooldown", shouldTrigger: false });
+    expect(gate.update(empty, 3300)).toMatchObject({ state: "watching", shouldTrigger: false });
+  });
+
+  it("triggers immediately on quick slight lift and drop using captured peak frame", () => {
+    const gate = new CardCornerGate({
+      burstWindowMs: 450,
+      cooldownMs: 2000,
+      minHitsToStart: 2,
+      clearFramesToRearm: 2,
+    });
+
+    const strong = evaluateCvPredictions([makePred(true, 0.78, 0.82, 0.8)], 3.0);
+    const none = evaluateCvPredictions([], 5.0);
+
+    expect(gate.update(strong, 100)).toMatchObject({ state: "bursting", captureBest: true });
+    // Cards lowered right away after brief 200ms check -> triggers on the captured peak frame
+    expect(gate.update(none, 300)).toMatchObject({
+      state: "cooldown",
+      captureBest: false,
+      shouldTrigger: true,
+    });
   });
 });
 
