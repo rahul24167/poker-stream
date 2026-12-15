@@ -120,3 +120,18 @@ Set either or both OAuth providers (`SESSION_SECRET` + Google and/or GitHub cred
 - **Optional allowlist**: `ALLOWED_EMAILS` and/or `ALLOWED_GITHUB_USERS` (comma-separated). Leave blank to allow any signed-in user.
 
 When OAuth is enabled, `/` and all camera/AI APIs require sign-in, while OBS connects without browser cookies using the per-user signed `obsToken` included in **Copy OBS URL**.
+
+---
+
+## Tiered Rate Limiting
+
+Built-in fixed-window rate limits protect all routes (`X-RateLimit-*` & `Retry-After` headers, keyed by user ID when authenticated or IP via `trust proxy`):
+
+| Tier | Routes | Default Limit | Env Override |
+| --- | --- | --- | --- |
+| Auth | `/login`, `/auth/*` | 30 req / 15 min | `RATE_LIMIT_AUTH_MAX` |
+| AI / Vision | `/api/vlm/identify`, `/api/recognition/events` (POST), `/api/detect-frame` | 60 req / 1 min | `RATE_LIMIT_AI_MAX` |
+| Mutations | `/api/overlay/{publish,seats,reset,config,token}`, `/api/templates/*` | 120 req / 1 min | `RATE_LIMIT_MUTATION_MAX` |
+| Reads / SSE | Read `/api/*` (`300/min`), `/api/overlay/stream` (`60/min`) | 300 / 60 per min | `RATE_LIMIT_READ_MAX`, `RATE_LIMIT_STREAM_MAX` |
+
+`/api/health` and static `/assets/*` stay exempt. Set `RATE_LIMIT_ENABLED=false` to disable.

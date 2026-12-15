@@ -9,6 +9,7 @@ import type { Suit } from "../cv/types.js";
 import { OAuthAuthManager, type OAuthSessionUser } from "./auth.js";
 import { decodeImageBuffer } from "./imageIo.js";
 import { OverlayHub, sanitizeOverlayCards } from "./overlayHub.js";
+import { InMemoryRateLimiter, parsePositiveIntEnv } from "./rateLimit.js";
 import { DiskTemplateStore } from "./templateStore.js";
 import { getVlmConfigSummary, identifyCardsWithVlm, type VlmClientOptions } from "./vlmClient.js";
 
@@ -33,12 +34,28 @@ function sendVlmError(res: Response, err: unknown, fallback: string): void {
   res.status(isTimeout ? 504 : isUpstream ? 502 : 400).json({ error: message });
 }
 
+export interface AppRateLimitOptions {
+  disabled?: boolean;
+  nowFn?: () => number;
+  authWindowMs?: number;
+  authMax?: number;
+  aiWindowMs?: number;
+  aiMax?: number;
+  mutationWindowMs?: number;
+  mutationMax?: number;
+  readWindowMs?: number;
+  readMax?: number;
+  streamWindowMs?: number;
+  streamMax?: number;
+}
+
 export interface AppOptions {
   templatesRoot?: string;
   staticDir?: string;
   vlmOptions?: VlmClientOptions;
   overlayHub?: OverlayHub;
   authManager?: OAuthAuthManager;
+  rateLimits?: AppRateLimitOptions;
 }
 
 export function createApp(options: AppOptions = {}): Express {
@@ -143,7 +160,59 @@ export function createApp(options: AppOptions = {}): Express {
   app.set("trust proxy", 1);
   app.use(express.json({ limit: "15mb" }));
 
-  app.get("/login", (req, res) => {
+  const env = options.vlmOptions?.env ?? process.env;
+  const rlOpts = options.rateLimits ?? {};
+  const rlDisabled = rlOpts.disabled ?? env.RATE_LIMIT_ENABLED === "false";
+  const rlNow = rlOpts.nowFn;
+  const ipKey = (req: Request) => req.ip || req.socket.remoteAddress || "unknown";
+  const userOrIpKey = (req: Request) => auth.getSessionUser(req)?.id ?? ipKey(req);
+
+  const authLimiter = new InMemoryRateLimiter({
+    name: "auth",
+    windowMs: rlOpts.authWindowMs ?? 15 * 60_000,
+    max: rlOpts.authMax ?? parsePositiveIntEnv(env.RATE_LIMIT_AUTH_MAX, 30),
+    keyFn: ipKey,
+    nowFn: rlNow,
+    disabled: rlDisabled,
+  }).middleware();
+
+  const aiLimiter = new InMemoryRateLimiter({
+    name: "ai",
+    windowMs: rlOpts.aiWindowMs ?? 60_000,
+    max: rlOpts.aiMax ?? parsePositiveIntEnv(env.RATE_LIMIT_AI_MAX, 60),
+    keyFn: userOrIpKey,
+    nowFn: rlNow,
+    disabled: rlDisabled,
+  }).middleware();
+
+  const mutationLimiter = new InMemoryRateLimiter({
+    name: "mutation",
+    windowMs: rlOpts.mutationWindowMs ?? 60_000,
+    max: rlOpts.mutationMax ?? parsePositiveIntEnv(env.RATE_LIMIT_MUTATION_MAX, 120),
+    keyFn: userOrIpKey,
+    nowFn: rlNow,
+    disabled: rlDisabled,
+  }).middleware();
+
+  const readLimiter = new InMemoryRateLimiter({
+    name: "read",
+    windowMs: rlOpts.readWindowMs ?? 60_000,
+    max: rlOpts.readMax ?? parsePositiveIntEnv(env.RATE_LIMIT_READ_MAX, 300),
+    keyFn: userOrIpKey,
+    nowFn: rlNow,
+    disabled: rlDisabled,
+  }).middleware();
+
+  const streamLimiter = new InMemoryRateLimiter({
+    name: "stream",
+    windowMs: rlOpts.streamWindowMs ?? 60_000,
+    max: rlOpts.streamMax ?? parsePositiveIntEnv(env.RATE_LIMIT_STREAM_MAX, 60),
+    keyFn: ipKey,
+    nowFn: rlNow,
+    disabled: rlDisabled,
+  }).middleware();
+
+  app.get("/login", authLimiter, (req, res) => {
     if (auth.isEnabled() && auth.getSessionUser(req)) {
       res.redirect("/");
       return;
@@ -151,28 +220,28 @@ export function createApp(options: AppOptions = {}): Express {
     res.type("html").send(auth.renderLoginPage(req));
   });
 
-  app.get("/auth/login/google", (req, res) => {
+  app.get("/auth/login/google", authLimiter, (req, res) => {
     auth.startLogin("google", req, res);
   });
 
-  app.get("/auth/login/github", (req, res) => {
+  app.get("/auth/login/github", authLimiter, (req, res) => {
     auth.startLogin("github", req, res);
   });
 
-  app.get("/auth/callback/google", (req, res) => {
+  app.get("/auth/callback/google", authLimiter, (req, res) => {
     void auth.handleCallback("google", req, res);
   });
 
-  app.get("/auth/callback/github", (req, res) => {
+  app.get("/auth/callback/github", authLimiter, (req, res) => {
     void auth.handleCallback("github", req, res);
   });
 
-  app.post("/auth/logout", (req, res) => {
+  app.post("/auth/logout", authLimiter, (req, res) => {
     auth.clearSessionCookie(res, req);
     res.json({ ok: true });
   });
 
-  app.get("/api/auth/me", (req, res) => {
+  app.get("/api/auth/me", readLimiter, (req, res) => {
     const enabled = auth.isEnabled();
     if (!enabled) {
       res.json({ authEnabled: false, user: null, providers: auth.enabledProviders() });
@@ -201,12 +270,12 @@ export function createApp(options: AppOptions = {}): Express {
     });
   });
 
-  app.get("/api/vlm/config", (req, res) => {
+  app.get("/api/vlm/config", readLimiter, (req, res) => {
     if (requireApiUser(req, res) === false) return;
     res.json(getVlmConfigSummary(options.vlmOptions?.env));
   });
 
-  app.post("/api/vlm/identify", async (req, res) => {
+  app.post("/api/vlm/identify", aiLimiter, async (req, res) => {
     const authCtx = authorizeTableMutation(req, res, req.body?.tableId ?? req.query.table);
     if (!authCtx) return;
     const controller = new AbortController();
@@ -272,7 +341,7 @@ export function createApp(options: AppOptions = {}): Express {
     }
   });
 
-  app.get("/api/recognition/events", (req, res) => {
+  app.get("/api/recognition/events", readLimiter, (req, res) => {
     const user = requireApiUser(req, res);
     if (user === false) return;
     const filterTable = typeof req.query.table === "string" ? req.query.table.trim() : "";
@@ -284,7 +353,7 @@ export function createApp(options: AppOptions = {}): Express {
     res.json(filtered);
   });
 
-  app.post("/api/recognition/events", async (req, res) => {
+  app.post("/api/recognition/events", aiLimiter, async (req, res) => {
     const authCtx = authorizeTableMutation(
       req,
       res,
@@ -397,7 +466,7 @@ export function createApp(options: AppOptions = {}): Express {
     }
   });
 
-  app.get("/api/overlay/token", (req, res) => {
+  app.get("/api/overlay/token", mutationLimiter, (req, res) => {
     const authCtx = authorizeTableMutation(req, res, req.query.table);
     if (!authCtx) return;
     res.json({
@@ -406,13 +475,13 @@ export function createApp(options: AppOptions = {}): Express {
     });
   });
 
-  app.get("/api/overlay/state", (req, res) => {
+  app.get("/api/overlay/state", readLimiter, (req, res) => {
     const access = authorizeOverlayRead(req, res, false);
     if (!access) return;
     res.json(getOverlayHub(access.key).getSnapshot());
   });
 
-  app.get("/api/overlay/stream", (req, res) => {
+  app.get("/api/overlay/stream", streamLimiter, (req, res) => {
     const access = authorizeOverlayRead(req, res, false);
     if (!access) return;
     const role = req.query.role === "control" ? "control" : "obs";
@@ -420,7 +489,7 @@ export function createApp(options: AppOptions = {}): Express {
     req.on("close", detach);
   });
 
-  app.post("/api/overlay/publish", (req, res) => {
+  app.post("/api/overlay/publish", mutationLimiter, (req, res) => {
     const { cards, immediate, seatId, cameraId, playerName, tableId } = req.body ?? {};
     const authCtx = authorizeTableMutation(req, res, tableId ?? req.query.table);
     if (!authCtx) return;
@@ -446,7 +515,7 @@ export function createApp(options: AppOptions = {}): Express {
     res.json(snapshot);
   });
 
-  app.post("/api/overlay/seats", (req, res) => {
+  app.post("/api/overlay/seats", mutationLimiter, (req, res) => {
     const authCtx = authorizeTableMutation(req, res, req.body?.tableId ?? req.query.table);
     if (!authCtx) return;
     const rawSeats = req.body?.seats;
@@ -473,7 +542,7 @@ export function createApp(options: AppOptions = {}): Express {
     res.json(hub.syncConnectedSeats(normalized));
   });
 
-  app.post("/api/overlay/reset", (req, res) => {
+  app.post("/api/overlay/reset", mutationLimiter, (req, res) => {
     const { immediate, seatId, tableId } = req.body ?? {};
     const authCtx = authorizeTableMutation(req, res, tableId ?? req.query.table);
     if (!authCtx) return;
@@ -486,7 +555,7 @@ export function createApp(options: AppOptions = {}): Express {
     );
   });
 
-  app.post("/api/overlay/config", (req, res) => {
+  app.post("/api/overlay/config", mutationLimiter, (req, res) => {
     const authCtx = authorizeTableMutation(req, res, req.body?.tableId ?? req.query.table);
     if (!authCtx) return;
     if (!req.body || typeof req.body !== "object") {
@@ -497,12 +566,12 @@ export function createApp(options: AppOptions = {}): Express {
     res.json(hub.updateConfig(req.body));
   });
 
-  app.get("/api/templates", (req, res) => {
+  app.get("/api/templates", readLimiter, (req, res) => {
     if (requireApiUser(req, res) === false) return;
     res.json(store.loadPayload());
   });
 
-  app.post("/api/templates/calibrate", (req, res) => {
+  app.post("/api/templates/calibrate", mutationLimiter, (req, res) => {
     if (requireApiUser(req, res) === false) return;
     try {
       const { cardCode, rankMask, suitMask } = req.body ?? {};
@@ -529,7 +598,7 @@ export function createApp(options: AppOptions = {}): Express {
     }
   });
 
-  app.delete("/api/templates/deck", (req, res) => {
+  app.delete("/api/templates/deck", mutationLimiter, (req, res) => {
     if (requireApiUser(req, res) === false) return;
     store.clearDeckTemplates();
     const payload = store.loadPayload();
@@ -537,7 +606,7 @@ export function createApp(options: AppOptions = {}): Express {
     res.json({ ok: true, templates: payload });
   });
 
-  app.post("/api/detect-frame", (req, res) => {
+  app.post("/api/detect-frame", aiLimiter, (req, res) => {
     if (requireApiUser(req, res) === false) return;
     try {
       const { imageBase64 } = req.body ?? {};
