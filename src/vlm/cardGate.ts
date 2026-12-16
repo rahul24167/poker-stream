@@ -21,6 +21,7 @@ export interface CardGateFrameSignal {
   maxConfidence: number;
   score: number;
   mad: number;
+  motionActive?: boolean;
 }
 
 export interface CardGateStepResult {
@@ -47,8 +48,8 @@ function isPlausibleCorner(
 ): boolean {
   const { x, y, w, h } = pred.candidate.cornerBox;
   if (w < 16 || h < 24) return false;
-  if (frameW !== undefined && (x < 4 || x + w > frameW - 4)) return false;
-  if (frameH !== undefined && (y < 4 || y + h > frameH - 4)) return false;
+  if (frameW !== undefined && (x < 4 || x + w > frameW - 4 || w > frameW * 0.36)) return false;
+  if (frameH !== undefined && (y < 4 || y + h > frameH - 4 || h > frameH * 0.48)) return false;
   return true;
 }
 
@@ -60,12 +61,13 @@ export function evaluateCvPredictions(
   predictions: readonly CardPrediction[],
   mad: number,
   frameWidth?: number,
-  frameHeight?: number
+  frameHeight?: number,
+  motionActive?: boolean
 ): CardGateFrameSignal {
   const plausible = predictions.filter((p) => isPlausibleCorner(p, frameWidth, frameHeight));
-  const accepted = plausible.filter((p) => p.accepted && p.confidence >= 0.58);
+  const accepted = plausible.filter((p) => p.accepted && p.confidence >= 0.6);
   const shapeMatched = plausible.filter(
-    (p) => !p.accepted && p.rankScore >= 0.45 && p.suitScore >= 0.48 && p.confidence >= 0.48
+    (p) => !p.accepted && p.rankScore >= 0.5 && p.suitScore >= 0.54 && p.confidence >= 0.54
   );
 
   let maxConfidence = 0;
@@ -76,11 +78,11 @@ export function evaluateCvPredictions(
     if (p.confidence > maxConfidence) maxConfidence = p.confidence;
   }
 
-  // Require either an accepted corner (>=0.58), 2 shape-matched corners, or 1 clear shape corner (>=0.50)
+  // Require either an accepted corner (>=0.60), 2 shape-matched corners, or 1 strong shape corner (>=0.56)
   const hasCorner =
     accepted.length >= 1 ||
     shapeMatched.length >= 2 ||
-    (shapeMatched.length === 1 && shapeMatched[0].confidence >= 0.5);
+    (shapeMatched.length === 1 && shapeMatched[0].confidence >= 0.56);
   const score = hasCorner
     ? accepted.length * 2.5 +
       shapeMatched.length * 1.3 +
@@ -96,6 +98,7 @@ export function evaluateCvPredictions(
     maxConfidence,
     score,
     mad,
+    motionActive,
   };
 }
 
@@ -139,7 +142,8 @@ export class CardCornerGate {
     nowMs: number,
     canTrigger = true
   ): CardGateStepResult {
-    if (signal.mad >= 1.4) {
+    const motionNow = signal.motionActive ?? signal.mad >= 1.6;
+    if (motionNow) {
       this.lastMotionMs = nowMs;
     }
 
@@ -149,7 +153,7 @@ export class CardCornerGate {
         this.hitStreak++;
         const strongImmediate =
           (signal.acceptedCount >= 1 && signal.maxConfidence >= 0.65) ||
-          (signal.shapeCount >= 1 && signal.mad >= 1.8);
+          (signal.shapeCount >= 1 && motionNow);
         if (strongImmediate || this.hitStreak >= this.cfg.minHitsToStart) {
           this.state = "bursting";
           this.pendingSingleHit = false;

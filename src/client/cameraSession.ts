@@ -35,6 +35,7 @@ export interface CameraTileElements {
   root: HTMLDivElement;
   canvas: HTMLCanvasElement;
   cropCanvas: HTMLCanvasElement;
+  cropCaptionEl: HTMLSpanElement;
   statusBadge: HTMLSpanElement;
   fpsText: HTMLSpanElement;
   madText: HTMLSpanElement;
@@ -153,6 +154,7 @@ export class BrowserCameraSession {
   private lastActivityMs = -Infinity;
   private peelEpisodeStartMs: number | null = null;
   private lastGateTriggerMs = -Infinity;
+  private warmupUntilMs = 0;
   private lastCardRoi: Box | null = null;
   private lastCapturedPreview: CapturedPreviewInfo | null = null;
   private shadowBoost = 0;
@@ -414,6 +416,7 @@ export class BrowserCameraSession {
     this.lastActivityMs = -Infinity;
     this.peelEpisodeStartMs = null;
     this.lastGateTriggerMs = -Infinity;
+    this.warmupUntilMs = performance.now() + 1400;
     this.frameBuffer.clear();
     this.motionDetector.reset();
     this.cardGate.reset();
@@ -431,6 +434,7 @@ export class BrowserCameraSession {
     this.cropPreviewCtx.clearRect(0, 0, this.ui.cropCanvas.width, this.ui.cropCanvas.height);
     this.ui.cropCanvas.classList.remove("has-capture");
     this.ui.cropCanvas.removeAttribute("title");
+    this.setCropCaption("No peel yet", "");
     this.resetDetectors();
     this.renderCards([]);
     this.setBadge("IDLE", "idle");
@@ -573,6 +577,19 @@ export class BrowserCameraSession {
     this.ui.statusBadge.className = kind === "idle" ? "status-pill" : `status-pill ${kind}`;
   }
 
+  private setCropCaption(label: string, stateClass: "" | "sent" | "error"): void {
+    this.ui.cropCaptionEl.textContent = label;
+    this.ui.cropCaptionEl.className = stateClass ? `crop-caption ${stateClass}` : "crop-caption";
+  }
+
+  private renderCaptureNotice(label: string, kind: "reading" | "empty" | "error"): void {
+    this.ui.cardsRow.innerHTML = "";
+    const span = document.createElement("span");
+    span.className = `peel-state-pill ${kind}`;
+    span.textContent = label;
+    this.ui.cardsRow.appendChild(span);
+  }
+
   private renderCards(cards: VlmCardResult[]): void {
     this.ui.cardsRow.innerHTML = "";
     if (cards.length === 0) {
@@ -588,7 +605,12 @@ export class BrowserCameraSession {
     }
   }
 
-  private evaluateCardGate(frame: RgbaFrame, mad: number, nowMs: number): CardGateStepResult {
+  private evaluateCardGate(
+    frame: RgbaFrame,
+    mad: number,
+    nowMs: number,
+    motionActive: boolean
+  ): CardGateStepResult {
     const recognizer = this.callbacks.getRecognizer();
     if (!recognizer) return this.lastGateStep;
 
@@ -607,8 +629,8 @@ export class BrowserCameraSession {
       enhanceLowLightRgbaInPlace(imgData.data, this.shadowBoost);
     }
     const res = analyzeFrame({ width: outW, height: outH, data: imgData.data }, this.cvCfg, recognizer);
-    const signal = evaluateCvPredictions(res.predictions, mad, outW, outH);
-    return this.cardGate.update(signal, nowMs, !this.isIdentifying);
+    const signal = evaluateCvPredictions(res.predictions, mad, outW, outH, motionActive);
+    return this.cardGate.update(signal, nowMs, !this.isIdentifying && nowMs >= this.warmupUntilMs);
   }
 
   private loop(): void {
@@ -638,6 +660,7 @@ export class BrowserCameraSession {
         const cfg = this.callbacks.getConfig();
         const useGate = cfg.cardGate && this.callbacks.getRecognizer() !== null;
         const isDup = isDuplicateVideoFrame(this.prevMotionFrame, this.lastFrame);
+        const warmedUp = now >= this.warmupUntilMs;
 
         if (!isDup || now - this.lastMotionEvalMs >= 90) {
           this.lastMotionEvalMs = now;
@@ -648,13 +671,15 @@ export class BrowserCameraSession {
             this.lastFrame,
             this.roiNorm,
             now,
-            !this.isIdentifying
+            !this.isIdentifying && warmedUp
           );
           this.ui.madText.textContent = `MAD ${this.lastMotionStep.mad.toFixed(1)}`;
 
           if (
-            this.lastMotionStep.state === "moving" ||
-            this.lastMotionStep.mad >= this.motionDetector.cfg.motionStartMad
+            warmedUp &&
+            (this.lastMotionStep.state === "moving" ||
+              (Boolean(this.lastMotionStep.isForegroundMotion) &&
+                this.lastMotionStep.mad >= this.motionDetector.cfg.motionStartMad))
           ) {
             this.lastActivityMs = now;
             if (this.peelEpisodeStartMs === null) {
@@ -668,9 +693,10 @@ export class BrowserCameraSession {
           }
 
           if (
-            !useGate &&
-            (this.lastMotionStep.state === "idle" || this.lastMotionStep.state === "settled") &&
-            !this.lastMotionStep.shouldTrigger
+            !warmedUp ||
+            (!useGate &&
+              (this.lastMotionStep.state === "idle" || this.lastMotionStep.state === "settled") &&
+              !this.lastMotionStep.shouldTrigger)
           ) {
             this.bestCandidateFrame = null;
             this.bestCandidateScore = -1;
@@ -684,6 +710,12 @@ export class BrowserCameraSession {
           }
         }
 
+        const motionActiveNow =
+          warmedUp &&
+          (this.lastMotionStep.state === "moving" ||
+            (Boolean(this.lastMotionStep.isForegroundMotion) &&
+              this.lastMotionStep.mad >= this.motionDetector.cfg.motionStopMad));
+
         const activePeel =
           this.lastMotionStep.state === "moving" ||
           this.lastMotionStep.state === "settling" ||
@@ -692,10 +724,15 @@ export class BrowserCameraSession {
         const cvIntervalMs = activePeel ? 35 : 110;
         let cvRanThisTick = false;
 
-        if (useGate && (!isDup && now - this.lastCvEvalMs >= cvIntervalMs)) {
+        if (useGate && warmedUp && (!isDup && now - this.lastCvEvalMs >= cvIntervalMs)) {
           this.lastCvEvalMs = now;
           cvRanThisTick = true;
-          this.lastGateStep = this.evaluateCardGate(this.lastFrame, this.lastMotionStep.mad, now);
+          this.lastGateStep = this.evaluateCardGate(
+            this.lastFrame,
+            this.lastMotionStep.mad,
+            now,
+            motionActiveNow
+          );
           if (this.lastGateStep.resetBest) {
             this.bestCandidateFrame = null;
             this.bestCandidateScore = -1;
@@ -712,6 +749,8 @@ export class BrowserCameraSession {
             frame: cloneFrame(this.lastFrame),
             timestampMs: now,
             mad: this.lastMotionStep.mad,
+            bgDiffMad: this.lastMotionStep.bgDiffMad,
+            changedFraction: this.lastMotionStep.changedFraction,
             quality,
             candidateCount: sig?.candidateCount ?? 0,
             acceptedCount: sig?.acceptedCount ?? 0,
@@ -721,7 +760,9 @@ export class BrowserCameraSession {
         }
 
         if (!this.isIdentifying) {
-          if (useGate && this.lastGateStep.state === "bursting") {
+          if (!warmedUp) {
+            this.setBadge("Calibrating", "idle");
+          } else if (useGate && this.lastGateStep.state === "bursting") {
             this.setBadge("Card Visible", "moving");
           } else if (this.lastMotionStep.state === "moving") {
             this.setBadge("Movement", "moving");
@@ -732,6 +773,8 @@ export class BrowserCameraSession {
               this.cards.map((c) => `${c.rank}${SUIT_UNICODE[c.suit]}`).join(" "),
               "confirmed"
             );
+          } else if (this.lastCapturedPreview) {
+            this.setBadge(this.lastCapturedPreview.cardsText, "idle");
           } else {
             this.setBadge("IDLE", "idle");
           }
@@ -739,7 +782,7 @@ export class BrowserCameraSession {
 
         this.renderCanvas();
 
-        if (useGate && this.lastGateStep.shouldTrigger && !this.isIdentifying) {
+        if (useGate && warmedUp && this.lastGateStep.shouldTrigger && !this.isIdentifying) {
           const winStart = (this.peelEpisodeStartMs ?? now - 600) - 160;
           const buffered = this.frameBuffer.selectBestInWindow(winStart, now);
           const best = buffered?.entry.frame ?? this.bestCandidateFrame ?? this.lastFrame;
@@ -750,7 +793,7 @@ export class BrowserCameraSession {
           this.bestCandidateFrame = null;
           this.bestCandidateScore = -1;
           void this.submitFrame("card visible", best);
-        } else if (this.lastMotionStep.shouldTrigger && !this.isIdentifying) {
+        } else if (warmedUp && this.lastMotionStep.shouldTrigger && !this.isIdentifying) {
           const winStart = (this.peelEpisodeStartMs ?? now - 900) - 160;
           const buffered = this.frameBuffer.selectBestInWindow(winStart, now);
           const episodeStart = this.peelEpisodeStartMs ?? now;
@@ -868,7 +911,11 @@ export class BrowserCameraSession {
     this.ui.cropCanvas.title = "Click to view full captured frame";
 
     if (reason !== "manual" && !captured.quality.passed) {
-      this.setBadge("Rejected", "idle");
+      this.setBadge("Skipped", "idle");
+      this.setCropCaption("Skipped (blur/dark)", "error");
+      if (this.cards.length === 0) {
+        this.renderCaptureNotice("Skipped poor frame — try holding clearer", "empty");
+      }
       this.ui.notesText.textContent = preview.notes;
       return;
     }
@@ -880,8 +927,12 @@ export class BrowserCameraSession {
     this.abortController = controller;
     this.isIdentifying = true;
     this.ui.identifyBtn.disabled = true;
-    this.setBadge("AI Reading...", "reading");
-    this.ui.notesText.textContent = `Sending crop (${reason}) to ${cfg.provider}...`;
+    this.setBadge("Peel Captured", "reading");
+    this.setCropCaption(`Sent to ${cfg.provider} · ${capturedAt}`, "sent");
+    if (prevCards.length === 0) {
+      this.renderCaptureNotice(`Peel captured · Reading with ${cfg.provider}...`, "reading");
+    }
+    this.ui.notesText.textContent = `Sent captured image (${reason}, ${preview.width}×${preview.height}) to ${cfg.provider}...`;
 
     try {
       const result = await dispatchRecognitionRequest({
@@ -906,7 +957,8 @@ export class BrowserCameraSession {
         this.lastCardRoi = captured.roi;
         this.renderCards(nextCards);
         this.setBadge(cardsLabel, "confirmed");
-        this.ui.notesText.textContent = result.notes || `Identified (${reason}, ${result.via}).`;
+        this.setCropCaption(`Sent · ${cardsLabel} (click)`, "sent");
+        this.ui.notesText.textContent = result.notes || `Peel captured · ${cardsLabel} (${result.via}).`;
         preview.cardsText = cardsLabel;
         preview.notes = this.ui.notesText.textContent;
         preview.statusKind = "confirmed";
@@ -917,6 +969,7 @@ export class BrowserCameraSession {
         this.cards = prevCards;
         this.renderCards(prevCards);
         this.setBadge(cardsLabel, "confirmed");
+        this.setCropCaption(`Sent · ${cardsLabel} (click)`, "sent");
         this.ui.notesText.textContent = "Cards laid down · Preserving seat hand until Reset.";
         preview.cardsText = cardsLabel;
         preview.notes = this.ui.notesText.textContent;
@@ -925,11 +978,12 @@ export class BrowserCameraSession {
       } else {
         this.cards = [];
         this.lastCardRoi = null;
-        this.renderCards([]);
-        this.setBadge("No Cards", "idle");
+        this.renderCaptureNotice("Peel captured · No card readable", "empty");
+        this.setBadge("Peel Captured", "idle");
+        this.setCropCaption("Sent · No card (click)", "sent");
         this.ui.notesText.textContent =
-          result.notes || "No readable card faces in Peel Zone.";
-        preview.cardsText = "No Cards";
+          result.notes || "Peel captured, but AI found no readable card face in this image.";
+        preview.cardsText = "Peel Captured (0 cards)";
         preview.notes = this.ui.notesText.textContent;
         preview.statusKind = "idle";
         this.callbacks.onCaptureUpdated?.(preview);
@@ -941,6 +995,10 @@ export class BrowserCameraSession {
       }
       const msg = err instanceof Error ? err.message : String(err);
       this.setBadge("AI Error", "error");
+      this.setCropCaption("Captured · AI error (click)", "error");
+      if (prevCards.length === 0) {
+        this.renderCaptureNotice("Peel captured · AI request failed", "error");
+      }
       this.ui.notesText.textContent = `Error: ${msg}`;
       preview.cardsText = "AI Error";
       preview.notes = `Error: ${msg}`;

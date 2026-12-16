@@ -23,6 +23,10 @@ export interface MotionConfig {
 export interface MotionStepResult {
   state: MotionState;
   mad: number;
+  bgDiffMad?: number;
+  changedFraction?: number;
+  noiseFloorMad?: number;
+  isForegroundMotion?: boolean;
   stillFrames: number;
   settleTarget: number;
   shouldTrigger: boolean;
@@ -64,6 +68,8 @@ export function computeRoiRect(
  */
 export class PeelMotionDetector {
   private prevGrid: Float32Array | null = null;
+  private bgGrid: Float32Array | null = null;
+  private noiseFloorMad = 0.8;
   private prevRoiKey = "";
   private hadMotionSinceTrigger = false;
   private motionFrames = 0;
@@ -77,6 +83,8 @@ export class PeelMotionDetector {
 
   public reset(): void {
     this.prevGrid = null;
+    this.bgGrid = null;
+    this.noiseFloorMad = 0.8;
     this.prevRoiKey = "";
     this.hadMotionSinceTrigger = false;
     this.motionFrames = 0;
@@ -115,8 +123,10 @@ export class PeelMotionDetector {
       }
     }
 
-    if (this.prevGrid === null || this.prevRoiKey !== roiKey) {
+    if (this.prevGrid === null || this.bgGrid === null || this.prevRoiKey !== roiKey) {
       this.prevGrid = currGrid;
+      this.bgGrid = new Float32Array(currGrid);
+      this.noiseFloorMad = 0.8;
       this.prevRoiKey = roiKey;
       this.hadMotionSinceTrigger = false;
       this.motionFrames = 0;
@@ -127,6 +137,10 @@ export class PeelMotionDetector {
       return {
         state: this.state,
         mad: 0,
+        bgDiffMad: 0,
+        changedFraction: 0,
+        noiseFloorMad: this.noiseFloorMad,
+        isForegroundMotion: false,
         stillFrames: 0,
         settleTarget: this.cfg.settleFrames,
         shouldTrigger: false,
@@ -134,26 +148,43 @@ export class PeelMotionDetector {
     }
 
     let diffSum = 0;
+    let bgDiffSum = 0;
+    let changedCells = 0;
     for (let i = 0; i < gridLen; i++) {
       diffSum += Math.abs(currGrid[i] - this.prevGrid[i]);
+      const bgD = Math.abs(currGrid[i] - this.bgGrid[i]);
+      bgDiffSum += bgD;
+      if (bgD >= 15) changedCells++;
     }
     const mad = diffSum / gridLen;
+    const bgDiffMad = bgDiffSum / gridLen;
+    const changedFraction = changedCells / gridLen;
     this.prevGrid = currGrid;
+
+    const effectiveStartMad = Math.max(
+      this.cfg.motionStartMad,
+      Math.min(5.2, this.noiseFloorMad * 1.65)
+    );
+    const effectiveStopMad = Math.max(
+      this.cfg.motionStopMad,
+      Math.min(4.0, this.noiseFloorMad * 1.35)
+    );
+    const isForegroundMotion = changedFraction >= 0.045 || bgDiffMad >= 3.0;
 
     const minMotionFrames = Math.max(1, this.cfg.minMotionFrames ?? 1);
     const settleMs = Math.max(0, this.cfg.settleMs ?? 0);
     let shouldTrigger = false;
 
-    if (mad >= this.cfg.motionStartMad) {
+    if (mad >= effectiveStartMad && (isForegroundMotion || this.hadMotionSinceTrigger)) {
       this.motionFrames++;
       this.deadbandFrames = 0;
       this.stillFrames = 0;
       this.settleStartMs = null;
-      if (this.motionFrames >= minMotionFrames || mad >= this.cfg.motionStartMad * 1.8) {
+      if (this.motionFrames >= minMotionFrames || mad >= effectiveStartMad * 1.8) {
         this.hadMotionSinceTrigger = true;
         this.state = "moving";
       }
-    } else if (mad <= this.cfg.motionStopMad) {
+    } else if (mad <= effectiveStopMad) {
       this.deadbandFrames = 0;
       if (this.hadMotionSinceTrigger) {
         if (this.settleStartMs === null) {
@@ -174,6 +205,8 @@ export class PeelMotionDetector {
           this.lastTriggerMs = nowMs;
           this.state = "settled";
           shouldTrigger = true;
+          // Refresh background baseline after trigger so slow resting shifts stay clean
+          this.bgGrid = new Float32Array(currGrid);
         } else {
           this.state = "settling";
         }
@@ -181,6 +214,10 @@ export class PeelMotionDetector {
         this.motionFrames = 0;
         this.settleStartMs = null;
         this.state = Number.isFinite(this.lastTriggerMs) ? "settled" : "idle";
+        this.noiseFloorMad = 0.88 * this.noiseFloorMad + 0.12 * mad;
+        for (let i = 0; i < gridLen; i++) {
+          this.bgGrid[i] = 0.88 * this.bgGrid[i] + 0.12 * currGrid[i];
+        }
       }
     } else if (this.hadMotionSinceTrigger) {
       // Allow up to 3 minor hand-tremor frames in the deadband without erasing settle progress.
@@ -195,11 +232,21 @@ export class PeelMotionDetector {
     } else {
       this.motionFrames = 0;
       this.deadbandFrames = 0;
+      if (mad < effectiveStartMad) {
+        this.noiseFloorMad = 0.9 * this.noiseFloorMad + 0.1 * mad;
+        for (let i = 0; i < gridLen; i++) {
+          this.bgGrid[i] = 0.9 * this.bgGrid[i] + 0.1 * currGrid[i];
+        }
+      }
     }
 
     return {
       state: this.state,
       mad,
+      bgDiffMad,
+      changedFraction,
+      noiseFloorMad: this.noiseFloorMad,
+      isForegroundMotion,
       stillFrames: this.stillFrames,
       settleTarget: this.cfg.settleFrames,
       shouldTrigger,

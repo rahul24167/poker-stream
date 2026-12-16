@@ -626,7 +626,10 @@ function buildCameraTileElements(cam: DiscoveredCamera, seatName: string): Camer
       <button class="btn secondary small torch-btn" type="button" disabled title="No LED flash on this camera — use Shadow Lift or Cam Bright">🔦 Flash</button>
     </div>
     <div class="cam-tile-footer">
-      <canvas class="cam-crop-thumb" width="116" height="76" tabindex="0" role="button" aria-label="Inspect captured frame"></canvas>
+      <div class="cam-crop-box">
+        <canvas class="cam-crop-thumb" width="116" height="76" tabindex="0" role="button" aria-label="Inspect captured frame sent to AI"></canvas>
+        <span class="crop-caption">No peel yet</span>
+      </div>
       <div class="cam-tile-meta">
         <div class="card-slots"></div>
         <p class="hint notes-text">Initializing camera...</p>
@@ -641,6 +644,7 @@ function buildCameraTileElements(cam: DiscoveredCamera, seatName: string): Camer
     root,
     canvas: root.querySelector(".cam-canvas") as HTMLCanvasElement,
     cropCanvas: root.querySelector(".cam-crop-thumb") as HTMLCanvasElement,
+    cropCaptionEl: root.querySelector(".crop-caption") as HTMLSpanElement,
     statusBadge: root.querySelector(".status-pill") as HTMLSpanElement,
     fpsText: root.querySelector(".fps-text") as HTMLSpanElement,
     madText: root.querySelector(".mad-text") as HTMLSpanElement,

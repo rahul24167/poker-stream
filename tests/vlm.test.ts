@@ -168,6 +168,29 @@ describe("PeelMotionDetector", () => {
     // Once canTrigger becomes true and stillness resumes, trigger fires immediately
     expect(det.update(tremor, null, 1150, true)).toMatchObject({ state: "settled", shouldTrigger: true });
   });
+
+  it("ignores persistent whole-frame ambient camera brightness flicker without foreground change", () => {
+    const det = new PeelMotionDetector({
+      motionStartMad: 2.8,
+      motionStopMad: 2.3,
+      minMotionFrames: 1,
+      settleFrames: 3,
+      settleMs: 180,
+      minCooldownMs: 1200,
+      gridW: 16,
+      gridH: 12,
+    });
+
+    const fA = makeSolidFrame(80, 60, 180);
+    const fB = makeSolidFrame(80, 60, 182.3); // subtle sensor flicker ~2.3 MAD globally, 0% bg diff >= 15
+    expect(det.update(fA, null, 0).state).toBe("idle");
+    for (let i = 1; i <= 10; i++) {
+      const step = det.update(i % 2 === 1 ? fB : fA, null, i * 60);
+      expect(step.state).toBe("idle");
+      expect(step.isForegroundMotion).toBe(false);
+      expect(step.shouldTrigger).toBe(false);
+    }
+  });
 });
 
 function makePred(
@@ -283,10 +306,36 @@ describe("CardCornerGate", () => {
     });
   });
 
+  it("rejects oversized bedsheet/background contours and suppresses triggers when motionActive is false", () => {
+    const gate = new CardCornerGate();
+    // 260x200 wrinkle on a 560x315 crop is larger than a real card corner -> rejected
+    const oversized = evaluateCvPredictions(
+      [makePred(true, 0.85, 0.9, 0.88, { x: 20, y: 20, w: 260, h: 200 })],
+      2.5,
+      560,
+      315,
+      true
+    );
+    expect(oversized.hasCorner).toBe(false);
+
+    // Real corner size, but motionActive is explicitly false (static ambient sensor noise)
+    const staticNoMotion = evaluateCvPredictions(
+      [makePred(true, 0.85, 0.9, 0.88, { x: 100, y: 40, w: 40, h: 80 })],
+      2.4,
+      560,
+      315,
+      false
+    );
+    expect(gate.update(staticNoMotion, 1000)).toMatchObject({
+      state: "watching",
+      shouldTrigger: false,
+    });
+  });
+
   it("captures single-frame shape-only rapid peel followed immediately by card drop", () => {
     const gate = new CardCornerGate();
-    // Single tilted/shadowed corner (rankScore=0.50, suitScore=0.52, conf=0.53) during gentle motion
-    const singleShape = evaluateCvPredictions([makePred(false, 0.5, 0.52, 0.53)], 1.6);
+    // Single tilted/shadowed corner (rankScore=0.55, suitScore=0.58, conf=0.57) during gentle motion
+    const singleShape = evaluateCvPredictions([makePred(false, 0.55, 0.58, 0.57)], 1.6);
     expect(singleShape.hasCorner).toBe(true);
 
     const hit1 = gate.update(singleShape, 100);

@@ -5,6 +5,8 @@ export interface BufferedFrameEntry {
   frame: RgbaFrame;
   timestampMs: number;
   mad: number;
+  bgDiffMad?: number;
+  changedFraction?: number;
   quality: BrowserQualityMetrics;
   candidateCount: number;
   acceptedCount: number;
@@ -97,11 +99,13 @@ export class RollingFrameBuffer {
 
     for (const e of candidates) {
       const whiteDelta = Math.max(0, e.quality.whiteFraction - baselineWhite);
+      const changed = e.changedFraction ?? 0;
       const cardSighting =
         e.acceptedCount > 0 ||
         e.shapeCount > 0 ||
-        e.candidateCount > 0 ||
-        whiteDelta >= 0.045;
+        (e.candidateCount > 0 && changed >= 0.045) ||
+        (changed >= 0.075 && whiteDelta >= 0.03) ||
+        (e.changedFraction === undefined && (e.candidateCount > 0 || whiteDelta >= 0.045));
       if (cardSighting) {
         hasCardEvidence = true;
       }
@@ -110,9 +114,10 @@ export class RollingFrameBuffer {
       const score =
         e.acceptedCount * 4.0 +
         e.shapeCount * 1.8 +
-        Math.min(e.candidateCount, 3) * 0.8 +
+        Math.min(e.candidateCount, 3) * 0.7 +
         e.cvScore * 0.6 +
-        whiteDelta * 3.0 +
+        Math.min(changed, 0.5) * 3.5 +
+        whiteDelta * 2.5 +
         e.quality.overallScore * 1.6 -
         blurPenalty;
 
