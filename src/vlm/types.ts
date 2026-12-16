@@ -1,6 +1,6 @@
 import type { Rank, Suit } from "../cv/types.js";
 
-export type VlmProvider = "gemini" | "ollama" | "openai";
+export type VlmProvider = "openai" | "anthropic" | "gemini" | "custom" | "ollama";
 
 export interface VlmCardResult {
   rank: Rank;
@@ -38,10 +38,17 @@ export interface VlmConfigSummary {
   defaultProvider: VlmProvider;
   hasGeminiKey: boolean;
   hasOpenaiKey: boolean;
+  hasAnthropicKey: boolean;
   providers: Record<VlmProvider, VlmProviderDefaults>;
 }
 
-export const VLM_PROVIDER_LIST: readonly VlmProvider[] = ["gemini", "ollama", "openai"];
+export const VLM_PROVIDER_LIST: readonly VlmProvider[] = [
+  "openai",
+  "anthropic",
+  "gemini",
+  "custom",
+  "ollama",
+];
 
 const RANK_ALIASES: Record<string, Rank> = {
   A: "A",

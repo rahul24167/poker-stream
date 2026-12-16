@@ -10,7 +10,7 @@ import {
   type MotionStepResult,
 } from "../vlm/motion.js";
 import type { VlmCardResult, VlmProvider } from "../vlm/types.js";
-import { dispatchRecognitionRequest, type LlmRouteMode } from "./directRecognition.js";
+import { dispatchRecognitionRequest } from "./directRecognition.js";
 
 export type MotionSensitivity = "sensitive" | "balanced" | "strict";
 
@@ -20,8 +20,6 @@ export interface RecognitionPayloadConfig {
   model: string;
   baseUrl: string;
   apiKey?: string;
-  hasServerKey: boolean;
-  routeMode: LlmRouteMode;
   autoSendObs: boolean;
   autoSettle: boolean;
   cardGate: boolean;
@@ -589,8 +587,6 @@ export class BrowserCameraSession {
         model: cfg.model,
         baseUrl: cfg.baseUrl,
         apiKey: cfg.apiKey,
-        hasServerKey: cfg.hasServerKey,
-        routeMode: cfg.routeMode,
         publishToOverlay: cfg.autoSendObs,
         signal: controller.signal,
       });

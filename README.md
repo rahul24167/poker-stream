@@ -135,3 +135,13 @@ Built-in fixed-window rate limits protect all routes (`X-RateLimit-*` & `Retry-A
 | Reads / SSE | Read `/api/*` (`300/min`), `/api/overlay/stream` (`60/min`) | 300 / 60 per min | `RATE_LIMIT_READ_MAX`, `RATE_LIMIT_STREAM_MAX` |
 
 `/api/health` and static `/assets/*` stay exempt. Set `RATE_LIMIT_ENABLED=false` to disable.
+
+---
+
+## BYOK (Bring Your Own Key) — Client-Side AI Execution
+
+The web app runs AI card detection **100% client-side from your browser** directly to your chosen provider (**OpenAI**, **Anthropic**, **Gemini**, custom OpenAI-compatible endpoints like OpenRouter/Groq/LM Studio, or local **Ollama**):
+
+- **Zero Backend Key Access**: User API keys are never sent to, processed by, or stored in our backend (`POST /api/vlm/identify` and `POST /api/recognition/events` reject payloads containing `apiKey` with `400`).
+- **Browser Memory by Default**: Keys default to **JavaScript memory** (cleared automatically on page reload), with optional user-selectable `sessionStorage` or `localStorage` storage.
+- **Direct Provider Calls**: Detected hole-card frames are sent straight from the browser to the AI provider (`anthropic-dangerous-direct-browser-access: true` for Claude, `x-goog-api-key` for Gemini, Bearer auth for OpenAI/compatible, or local `127.0.0.1:11434` for Ollama). Only the lightweight card result (`{ cards, seatId }`) is synced to `/api/overlay/publish` for OBS.

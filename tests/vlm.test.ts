@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { CardPrediction } from "../src/cv/types.js";
 import { identifyCardsWithVlm, parseImageBase64Payload } from "../src/server/vlmClient.js";
 import { executeDirectVlmIdentify } from "../src/vlm/clientCore.js";
+import { validateByokKeyFormat } from "../src/client/directRecognition.js";
 import { CardCornerGate, evaluateCvPredictions } from "../src/vlm/cardGate.js";
 import { assessBrowserCropQuality } from "../src/vlm/frameQuality.js";
 import { PeelMotionDetector, computeRoiRect } from "../src/vlm/motion.js";
@@ -518,5 +519,96 @@ describe("VLM Provider Adapters", () => {
       "http://127.0.0.1:11434/api/chat",
       "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
     ]);
+  });
+
+  it("calls Anthropic directly with browser CORS header and normalizes response", async () => {
+    const capturedCalls: Array<{ url: string; headers: Record<string, string>; body: any }> = [];
+    const fetchMock = async (url: string, init?: RequestInit) => {
+      capturedCalls.push({
+        url,
+        headers: (init?.headers ?? {}) as Record<string, string>,
+        body: init?.body ? JSON.parse(String(init.body)) : undefined,
+      });
+      return new Response(
+        JSON.stringify({
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                cards: [
+                  { rank: "10", suit: "diamonds", confidence: 0.96 },
+                  { rank: "J", suit: "clubs", confidence: 0.94 },
+                ],
+                notes: "clear corner peek",
+              }),
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    };
+
+    const res = await executeDirectVlmIdentify(
+      {
+        imageBase64: "data:image/jpeg;base64,BBBB",
+        provider: "anthropic",
+        model: "claude-sonnet-4-20250514",
+        baseUrl: "https://api.anthropic.com",
+        apiKey: "sk-ant-api03-test-valid-key-1234567890",
+        maxCards: 2,
+      },
+      { fetchFn: fetchMock }
+    );
+
+    expect(res.ok).toBe(true);
+    expect(res.provider).toBe("anthropic");
+    expect(res.cards).toHaveLength(2);
+    expect(res.cards[0]).toMatchObject({ rank: "10", suit: "diamonds" });
+    expect(res.cards[1]).toMatchObject({ rank: "J", suit: "clubs" });
+    expect(capturedCalls).toHaveLength(1);
+    expect(capturedCalls[0].url).toBe("https://api.anthropic.com/v1/messages");
+    expect(capturedCalls[0].headers["x-api-key"]).toBe("sk-ant-api03-test-valid-key-1234567890");
+    expect(capturedCalls[0].headers["anthropic-version"]).toBe("2023-06-01");
+    expect(capturedCalls[0].headers["anthropic-dangerous-direct-browser-access"]).toBe("true");
+    expect(capturedCalls[0].body.messages[0].content[0]).toMatchObject({
+      type: "image",
+      source: { type: "base64", media_type: "image/jpeg", data: "BBBB" },
+    });
+  });
+});
+
+describe("BYOK Key Format Validation", () => {
+  it("validates provider prefixes, blocks placeholders, and allows keyless local Ollama", () => {
+    expect(validateByokKeyFormat("ollama", "http://127.0.0.1:11434", "").valid).toBe(true);
+    expect(validateByokKeyFormat("custom", "http://127.0.0.1:1234/v1", "").valid).toBe(true);
+    expect(validateByokKeyFormat("openai", "https://api.openai.com/v1", "").valid).toBe(false);
+    expect(
+      validateByokKeyFormat("openai", "https://api.openai.com/v1", "sk-ant-api03-wrong-provider-12345")
+        .valid
+    ).toBe(false);
+    expect(
+      validateByokKeyFormat("openai", "https://api.openai.com/v1", "sk-proj-valid-openai-key-12345678")
+        .valid
+    ).toBe(true);
+    expect(
+      validateByokKeyFormat("anthropic", "https://api.anthropic.com", "sk-ant-api03-valid-key-123456789")
+        .valid
+    ).toBe(true);
+    expect(
+      validateByokKeyFormat("gemini", "https://generativelanguage.googleapis.com", "AIzaSyValidGeminiKeyExample123456")
+        .valid
+    ).toBe(true);
+    expect(
+      validateByokKeyFormat("custom", "https://openrouter.ai/api/v1", "sk-or-v1-validcustomkey")
+        .valid
+    ).toBe(true);
+    expect(
+      validateByokKeyFormat("openai", "https://api.openai.com/v1", "your-api-key")
+        .valid
+    ).toBe(false);
+    expect(
+      validateByokKeyFormat("openai", "https://api.openai.com/v1", "sk-proj has spaces")
+        .valid
+    ).toBe(false);
   });
 });

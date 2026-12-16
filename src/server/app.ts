@@ -298,6 +298,13 @@ export function createApp(options: AppOptions = {}): Express {
         publishToOverlay,
         tableId,
       } = req.body ?? {};
+      if (apiKey !== undefined && String(apiKey).trim().length > 0) {
+        res.status(400).json({
+          error:
+            "BYOK policy: API keys must remain in your browser and cannot be sent to the backend.",
+        });
+        return;
+      }
       if (typeof imageBase64 !== "string" || imageBase64.trim().length === 0) {
         res.status(400).json({ error: "Expected { imageBase64 } in request body" });
         return;
@@ -309,7 +316,6 @@ export function createApp(options: AppOptions = {}): Express {
           provider,
           model,
           baseUrl,
-          apiKey,
           maxCards: typeof maxCards === "number" ? maxCards : undefined,
           hint: typeof hint === "string" ? hint : undefined,
         },
@@ -385,6 +391,14 @@ export function createApp(options: AppOptions = {}): Express {
         publishToOverlay,
       } = req.body ?? {};
 
+      if (apiKey !== undefined && String(apiKey).trim().length > 0) {
+        res.status(400).json({
+          error:
+            "BYOK policy: API keys must remain in your browser and cannot be sent to the backend.",
+        });
+        return;
+      }
+
       if (typeof image !== "string" || image.trim().length === 0) {
         res.status(400).json({ error: "Expected { event_id, image } in request body" });
         return;
@@ -399,7 +413,6 @@ export function createApp(options: AppOptions = {}): Express {
           provider,
           model,
           baseUrl,
-          apiKey,
           maxCards: typeof maxCards === "number" ? maxCards : 2,
         },
         {

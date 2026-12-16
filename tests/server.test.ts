@@ -221,4 +221,44 @@ describe("Express V0 API", () => {
     const bobState = await request(app).get("/api/overlay/state?table=room_bob");
     expect(bobState.body.displayed.seats).toEqual([]);
   });
+
+  it("rejects client API keys on backend endpoints to enforce BYOK zero-key isolation", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "poker-v0-"));
+    tempDirs.push(tmp);
+    copyDefaultsInto(tmp);
+
+    let remoteCalled = false;
+    const app = createApp({
+      templatesRoot: tmp,
+      staticDir: path.join(tmp, "missing"),
+      vlmOptions: {
+        env: { GEMINI_API_KEY: "server-only-key" },
+        fetchFn: async () => {
+          remoteCalled = true;
+          return new Response("{}", { status: 200 });
+        },
+      },
+    });
+
+    const vlmRes = await request(app).post("/api/vlm/identify").send({
+      imageBase64: "data:image/jpeg;base64,/9j/4AAQ",
+      provider: "openai",
+      apiKey: "sk-user-secret-must-never-reach-backend",
+    });
+    expect(vlmRes.status).toBe(400);
+    expect(vlmRes.body.error).toMatch(/BYOK/i);
+
+    const evtRes = await request(app).post("/api/recognition/events").send({
+      event_id: "evt_byok_reject",
+      table_id: "table_01",
+      seat_id: "seat_01",
+      camera_id: "camera_01",
+      image: "data:image/jpeg;base64,/9j/4AAQ",
+      provider: "anthropic",
+      apiKey: "sk-ant-user-secret-must-never-reach-backend",
+    });
+    expect(evtRes.status).toBe(400);
+    expect(evtRes.body.error).toMatch(/BYOK/i);
+    expect(remoteCalled).toBe(false);
+  });
 });

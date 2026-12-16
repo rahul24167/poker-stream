@@ -136,37 +136,43 @@
         </section>
 
         <section class="panel">
-          <h2>AI Vision Provider (Your Device / Keys)</h2>
+          <div class="panel-head">
+            <h2>AI Vision (Client-Side BYOK)</h2>
+            <span id="byokStatusBadge" class="status-pill moving">Key Required</span>
+          </div>
           <p class="hint">
-            Run <strong>Ollama / LM Studio</strong> directly on your device, or use <strong>Gemini / OpenAI</strong> with keys saved locally in your browser only.
+            Enter a key for <strong>OpenAI</strong>, <strong>Anthropic</strong>, <strong>Gemini</strong>, or another provider. Card images go directly from your browser to the provider — <strong>our backend never receives or stores your key</strong>.
           </p>
           <div class="cal-form">
             <div class="cal-row">
-              <label for="vlmRouteMode">Execution</label>
-              <select id="vlmRouteMode">
-                <option value="direct" selected>Your Device / Direct API (Private)</option>
-                <option value="server">Via App Server (Relay)</option>
-              </select>
-            </div>
-            <div class="cal-row">
               <label for="vlmProvider">Provider</label>
               <select id="vlmProvider">
-                <option value="gemini">Gemini API</option>
-                <option value="ollama">Ollama (Your Device)</option>
-                <option value="openai">OpenAI / LM Studio</option>
+                <option value="openai">OpenAI (GPT-4o Vision)</option>
+                <option value="anthropic">Anthropic (Claude Vision)</option>
+                <option value="gemini">Gemini (Google AI)</option>
+                <option value="custom">Other / OpenAI-Compatible</option>
+                <option value="ollama">Ollama (Local Device)</option>
               </select>
             </div>
             <div class="cal-row">
               <label for="vlmModel">Model</label>
-              <input id="vlmModel" type="text" placeholder="gemini-2.5-flash" />
+              <input id="vlmModel" type="text" placeholder="gpt-4o-mini" />
             </div>
             <div class="cal-row">
               <label for="vlmBaseUrl">Base URL</label>
-              <input id="vlmBaseUrl" type="text" placeholder="https://generativelanguage.googleapis.com" />
+              <input id="vlmBaseUrl" type="text" placeholder="https://api.openai.com/v1" />
             </div>
             <div class="cal-row">
               <label for="vlmApiKey">API Key</label>
-              <input id="vlmApiKey" type="password" autocomplete="off" placeholder="Stored on this device only" />
+              <input id="vlmApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="Kept in browser memory only" />
+            </div>
+            <div class="cal-row">
+              <label for="keyStorageMode">Key Storage</label>
+              <select id="keyStorageMode">
+                <option value="memory" selected>Browser Memory (Cleared on reload — Recommended)</option>
+                <option value="session">Session Storage (Until tab closes)</option>
+                <option value="local">Local Storage (Persistent on device)</option>
+              </select>
             </div>
             <div class="cal-row">
               <label for="motionSensitivity">Motion</label>
@@ -176,13 +182,9 @@
                 <option value="strict">Strict (noisy lighting)</option>
               </select>
             </div>
-            <label class="checkbox-label small-check">
-              <input type="checkbox" id="rememberKeyEl" checked />
-              Save API key locally on this device only
-            </label>
             <div class="btn-row">
-              <button id="testAiBtn" class="btn secondary small">Test Connection</button>
-              <button id="clearKeysBtn" class="btn secondary small">Clear Saved Keys</button>
+              <button id="testAiBtn" class="btn secondary small">Validate &amp; Test Key</button>
+              <button id="clearKeysBtn" class="btn secondary small">Clear Keys</button>
             </div>
             <div id="vlmConfigHint" class="cal-status"></div>
           </div>

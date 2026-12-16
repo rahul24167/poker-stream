@@ -374,6 +374,87 @@ async function callOpenAiCompatible(
   return text;
 }
 
+async function callAnthropic(
+  fetchFn: FetchLike,
+  baseUrl: string,
+  model: string,
+  apiKey: string,
+  prompt: string,
+  mimeType: string,
+  base64: string,
+  signal: AbortSignal
+): Promise<string> {
+  const cleanBase = trimTrailingSlashes(baseUrl);
+  const endpoint = cleanBase.endsWith("/v1/messages")
+    ? cleanBase
+    : cleanBase.endsWith("/v1")
+      ? `${cleanBase}/messages`
+      : `${cleanBase}/v1/messages`;
+
+  const normalizedMime = mimeType === "image/jpg" ? "image/jpeg" : mimeType;
+
+  const res = await fetchFn(endpoint, {
+    method: "POST",
+    signal,
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": apiKey,
+      "anthropic-version": "2023-06-01",
+      "anthropic-dangerous-direct-browser-access": "true",
+    },
+    body: JSON.stringify({
+      model,
+      max_tokens: 450,
+      temperature: 0,
+      system:
+        "You are an exact poker playing-card vision reader. Respond strictly with valid JSON matching the requested schema.",
+      messages: [
+        {
+          role: "user",
+          content: [
+            {
+              type: "image",
+              source: {
+                type: "base64",
+                media_type: normalizedMime,
+                data: base64,
+              },
+            },
+            {
+              type: "text",
+              text: `${prompt}\n\nRespond ONLY with a single JSON object (no markdown fences) matching {"cards":[{"rank":"A|K|Q|J|10|9|8|7|6|5|4|3|2","suit":"spades|hearts|diamonds|clubs","confidence":0.0}],"notes":"brief observation"}.`,
+            },
+          ],
+        },
+      ],
+    }),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(`Anthropic HTTP ${res.status}: ${errText.slice(0, 300)}`);
+  }
+
+  const json = (await res.json()) as {
+    content?: Array<{ type?: string; text?: string }>;
+    error?: { message?: string };
+  };
+  if (json.error?.message) {
+    throw new Error(`Anthropic API error: ${json.error.message}`);
+  }
+  const rawText =
+    json.content
+      ?.filter((block) => block.type === "text" && typeof block.text === "string")
+      .map((block) => block.text ?? "")
+      .join("\n")
+      .trim() ?? "";
+
+  if (!rawText) {
+    throw new Error("Anthropic returned an empty response payload");
+  }
+  return rawText;
+}
+
 export async function executeDirectVlmIdentify(
   req: VlmIdentifyRequest & { provider: VlmProvider; model: string; baseUrl: string },
   opts: CoreVlmCallOptions = {}
@@ -398,8 +479,11 @@ export async function executeDirectVlmIdentify(
   if (provider === "gemini" && !apiKey) {
     throw new Error("Gemini API key required (enter your API key in AI Settings)");
   }
-  if (provider === "openai" && !apiKey && !isLocalEndpoint(baseUrl)) {
-    throw new Error("API key required for remote OpenAI endpoint");
+  if (provider === "anthropic" && !apiKey) {
+    throw new Error("Anthropic API key required (enter your API key in AI Settings)");
+  }
+  if ((provider === "openai" || provider === "custom") && !apiKey && !isLocalEndpoint(baseUrl)) {
+    throw new Error("API key required for remote AI provider endpoint");
   }
 
   const prompt = buildPokerPrompt(maxCards, req.hint);
@@ -409,6 +493,8 @@ export async function executeDirectVlmIdentify(
   let rawText: string;
   if (provider === "gemini") {
     rawText = await callGemini(fetchFn, baseUrl, model, apiKey, prompt, mimeType, base64, signal);
+  } else if (provider === "anthropic") {
+    rawText = await callAnthropic(fetchFn, baseUrl, model, apiKey, prompt, mimeType, base64, signal);
   } else if (provider === "ollama") {
     rawText = await callOllama(fetchFn, baseUrl, model, prompt, base64, signal);
   } else {

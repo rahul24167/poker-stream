@@ -17,11 +17,14 @@ import {
 import {
   dispatchRecognitionRequest,
   testBrowserLlmConnection,
-  type LlmRouteMode,
+  validateByokKeyFormat,
+  type KeyStorageMode,
 } from "./directRecognition.js";
 import { isLocalEndpoint } from "../vlm/clientCore.js";
 
 const STORAGE_KEY = "poker-stream:webapp-settings:v2";
+const SESSION_BYOK_KEY = "poker-stream:byok:session:v1";
+const LOCAL_BYOK_KEY = "poker-stream:byok:local:v1";
 
 interface CameraPref {
   enabled: boolean;
@@ -32,7 +35,6 @@ interface CameraPref {
 interface SavedSettings {
   tableId: string;
   provider: VlmProvider;
-  routeMode: LlmRouteMode;
   models: Partial<Record<VlmProvider, string>>;
   baseUrls: Partial<Record<VlmProvider, string>>;
   autoSettle: boolean;
@@ -40,10 +42,12 @@ interface SavedSettings {
   autoSendObs: boolean;
   obsConfig: OverlayConfig;
   sensitivity: MotionSensitivity;
-  rememberKey: boolean;
-  apiKeys?: Partial<Record<VlmProvider, string>>;
+  keyStorageMode: KeyStorageMode;
   cameras: Record<string, CameraPref>;
 }
+
+const inMemoryApiKeys: Partial<Record<VlmProvider, string>> = {};
+const verifiedKeySignatures = new Map<string, "ok" | "err">();
 
 interface DiscoveredCamera {
   deviceId: string;
@@ -60,20 +64,82 @@ function makeRoomId(): string {
   return `tbl_${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
 }
 
+function isValidProvider(val: unknown): val is VlmProvider {
+  return (
+    val === "openai" ||
+    val === "anthropic" ||
+    val === "gemini" ||
+    val === "custom" ||
+    val === "ollama"
+  );
+}
+
+function loadByokKeysIntoMemory(mode: KeyStorageMode): void {
+  for (const k of Object.keys(inMemoryApiKeys) as VlmProvider[]) {
+    delete inMemoryApiKeys[k];
+  }
+  try {
+    if (mode === "memory") {
+      sessionStorage.removeItem(SESSION_BYOK_KEY);
+      localStorage.removeItem(LOCAL_BYOK_KEY);
+      return;
+    }
+    const raw =
+      mode === "session"
+        ? sessionStorage.getItem(SESSION_BYOK_KEY)
+        : localStorage.getItem(LOCAL_BYOK_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    for (const [k, v] of Object.entries(parsed)) {
+      if (isValidProvider(k) && typeof v === "string" && v.trim()) {
+        inMemoryApiKeys[k] = v;
+      }
+    }
+  } catch {
+    // Ignore corrupt or restricted web storage
+  }
+}
+
+function persistByokKeys(): void {
+  try {
+    if (settings.keyStorageMode === "memory") {
+      sessionStorage.removeItem(SESSION_BYOK_KEY);
+      localStorage.removeItem(LOCAL_BYOK_KEY);
+      return;
+    }
+    const cleanPayload: Partial<Record<VlmProvider, string>> = {};
+    for (const [k, v] of Object.entries(inMemoryApiKeys)) {
+      if (isValidProvider(k) && typeof v === "string" && v.trim()) {
+        cleanPayload[k] = v.trim();
+      }
+    }
+    if (settings.keyStorageMode === "session") {
+      sessionStorage.setItem(SESSION_BYOK_KEY, JSON.stringify(cleanPayload));
+      localStorage.removeItem(LOCAL_BYOK_KEY);
+    } else {
+      localStorage.setItem(LOCAL_BYOK_KEY, JSON.stringify(cleanPayload));
+      sessionStorage.removeItem(SESSION_BYOK_KEY);
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 function loadSettings(): SavedSettings {
   const defaultObs = createDefaultOverlayConfig();
   const urlTable = new URLSearchParams(window.location.search).get("table")?.trim();
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw) as Partial<SavedSettings>;
-      return {
+      const parsed = JSON.parse(raw) as Partial<SavedSettings> & { apiKeys?: unknown };
+      const keyStorageMode: KeyStorageMode =
+        parsed.keyStorageMode === "session" || parsed.keyStorageMode === "local"
+          ? parsed.keyStorageMode
+          : "memory";
+
+      const loaded: SavedSettings = {
         tableId: urlTable || parsed.tableId || makeRoomId(),
-        provider:
-          parsed.provider === "gemini" || parsed.provider === "ollama" || parsed.provider === "openai"
-            ? parsed.provider
-            : "gemini",
-        routeMode: parsed.routeMode === "server" ? "server" : "direct",
+        provider: isValidProvider(parsed.provider) ? parsed.provider : "openai",
         models: parsed.models ?? {},
         baseUrls: parsed.baseUrls ?? {},
         autoSettle: parsed.autoSettle ?? true,
@@ -86,18 +152,27 @@ function loadSettings(): SavedSettings {
           parsed.sensitivity === "strict"
             ? parsed.sensitivity
             : "balanced",
-        rememberKey: parsed.rememberKey ?? true,
-        apiKeys: parsed.rememberKey !== false ? parsed.apiKeys ?? {} : {},
+        keyStorageMode,
         cameras: parsed.cameras ?? {},
       };
+      // Purge any legacy plaintext apiKeys field from persistent webapp-settings storage
+      if ("apiKeys" in parsed || "rememberKey" in parsed || "routeMode" in parsed) {
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(loaded));
+        } catch {
+          // Ignore
+        }
+      }
+      loadByokKeysIntoMemory(keyStorageMode);
+      return loaded;
     }
   } catch {
     // Ignore corrupt localStorage
   }
+  loadByokKeysIntoMemory("memory");
   return {
     tableId: urlTable || makeRoomId(),
-    provider: "gemini",
-    routeMode: "direct",
+    provider: "openai",
     models: {},
     baseUrls: {},
     autoSettle: true,
@@ -105,8 +180,7 @@ function loadSettings(): SavedSettings {
     autoSendObs: true,
     obsConfig: defaultObs,
     sensitivity: "balanced",
-    rememberKey: true,
-    apiKeys: {},
+    keyStorageMode: "memory",
     cameras: {},
   };
 }
@@ -114,12 +188,8 @@ function loadSettings(): SavedSettings {
 let settings: SavedSettings = loadSettings();
 
 function saveSettings(): void {
-  const toSave: SavedSettings = {
-    ...settings,
-    apiKeys: settings.rememberKey ? settings.apiKeys : {},
-  };
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(toSave));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
   } catch {
     // Ignore storage quota errors
   }
@@ -163,13 +233,13 @@ const obsFourColorEl = document.getElementById("obsFourColor") as HTMLInputEleme
 const obsShowBacksEl = document.getElementById("obsShowBacks") as HTMLInputElement;
 const obsCopyHint = document.getElementById("obsCopyHint") as HTMLDivElement;
 
-const vlmRouteModeEl = document.getElementById("vlmRouteMode") as HTMLSelectElement;
 const vlmProviderEl = document.getElementById("vlmProvider") as HTMLSelectElement;
 const vlmModelEl = document.getElementById("vlmModel") as HTMLInputElement;
 const vlmBaseUrlEl = document.getElementById("vlmBaseUrl") as HTMLInputElement;
 const vlmApiKeyEl = document.getElementById("vlmApiKey") as HTMLInputElement;
+const keyStorageModeEl = document.getElementById("keyStorageMode") as HTMLSelectElement;
+const byokStatusBadge = document.getElementById("byokStatusBadge") as HTMLSpanElement;
 const motionSensitivityEl = document.getElementById("motionSensitivity") as HTMLSelectElement;
-const rememberKeyEl = document.getElementById("rememberKeyEl") as HTMLInputElement;
 const testAiBtn = document.getElementById("testAiBtn") as HTMLButtonElement;
 const clearKeysBtn = document.getElementById("clearKeysBtn") as HTMLButtonElement;
 const vlmConfigHint = document.getElementById("vlmConfigHint") as HTMLDivElement;
@@ -242,22 +312,27 @@ async function refreshObsToken(): Promise<boolean> {
 }
 
 const DEFAULT_PROVIDER_MODELS: Record<VlmProvider, string> = {
-  gemini: "gemini-2.5-flash",
-  ollama: "qwen2.5vl:3b",
   openai: "gpt-4o-mini",
+  anthropic: "claude-sonnet-4-20250514",
+  gemini: "gemini-2.5-flash",
+  custom: "gpt-4o-mini",
+  ollama: "qwen2.5vl:3b",
 };
 
 const DEFAULT_PROVIDER_URLS: Record<VlmProvider, string> = {
-  gemini: "https://generativelanguage.googleapis.com",
-  ollama: "http://127.0.0.1:11434",
   openai: "https://api.openai.com/v1",
+  anthropic: "https://api.anthropic.com",
+  gemini: "https://generativelanguage.googleapis.com",
+  custom: "https://openrouter.ai/api/v1",
+  ollama: "http://127.0.0.1:11434",
 };
 
-function hasServerEnvKey(provider: VlmProvider): boolean {
-  return Boolean(
-    (provider === "gemini" && serverConfig?.hasGeminiKey) ||
-      (provider === "openai" && serverConfig?.hasOpenaiKey)
-  );
+function getActiveApiKey(provider: VlmProvider = settings.provider): string {
+  return (inMemoryApiKeys[provider] ?? "").trim();
+}
+
+function getKeySignature(provider: VlmProvider, baseUrl: string, key: string): string {
+  return `${provider}::${baseUrl}::${key}`;
 }
 
 function getEffectiveModel(): string {
@@ -276,46 +351,69 @@ function getEffectiveBaseUrl(): string {
   );
 }
 
+function storageModeLabel(mode: KeyStorageMode): string {
+  if (mode === "session") return "sessionStorage (cleared when tab closes)";
+  if (mode === "local") return "localStorage (persistent on device)";
+  return "browser memory (cleared on reload)";
+}
+
 function refreshProviderStatusHint(): void {
   const provider = settings.provider;
   const baseUrl = getEffectiveBaseUrl();
   const isLocal = provider === "ollama" || isLocalEndpoint(baseUrl);
-  const hasBrowserKey = Boolean(vlmApiKeyEl.value.trim());
-  const serverKeyAvail = hasServerEnvKey(provider);
+  const rawKey = vlmApiKeyEl.value.trim() || getActiveApiKey(provider);
+  const storageText = storageModeLabel(settings.keyStorageMode);
+  const check = validateByokKeyFormat(provider, baseUrl, rawKey);
+  const verifiedState = verifiedKeySignatures.get(getKeySignature(provider, baseUrl, rawKey));
 
-  if (provider === "ollama") {
-    vlmApiKeyEl.placeholder = "Not needed for local Ollama";
-    if (settings.routeMode === "direct") {
-      vlmConfigHint.textContent =
-        window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1"
-          ? "Direct to local Ollama (http://127.0.0.1:11434) on this device."
-          : 'Direct to Ollama on YOUR device (start Ollama with OLLAMA_ORIGINS="*" if blocked).';
+  if (isLocal && !rawKey) {
+    vlmApiKeyEl.placeholder =
+      provider === "ollama" ? "Not needed for local Ollama" : "Optional for local endpoint";
+    if (verifiedState === "ok") {
+      byokStatusBadge.textContent = "Local Verified ✓";
+      byokStatusBadge.className = "status-pill confirmed";
+    } else if (verifiedState === "err") {
+      byokStatusBadge.textContent = "Local Offline";
+      byokStatusBadge.className = "status-pill error";
     } else {
-      vlmConfigHint.textContent = "Routing Ollama requests via app server relay.";
+      byokStatusBadge.textContent = "Local Direct";
+      byokStatusBadge.className = "status-pill confirmed";
     }
-    vlmConfigHint.className = "cal-status";
-  } else if (isLocal) {
-    vlmApiKeyEl.placeholder = "Optional for local server";
     vlmConfigHint.textContent =
-      settings.routeMode === "direct"
-        ? `Direct to local endpoint (${baseUrl}) on your device.`
-        : `Routing to ${baseUrl} via app server.`;
-    vlmConfigHint.className = "cal-status";
-  } else if (hasBrowserKey) {
-    vlmApiKeyEl.placeholder = "Stored on this device only";
-    vlmConfigHint.textContent =
-      settings.routeMode === "direct"
-        ? `Direct ${provider} API call using key stored on your device.`
-        : `Sending via app server using key from your device.`;
-    vlmConfigHint.className = "cal-status";
-  } else if (serverKeyAvail) {
-    vlmApiKeyEl.placeholder = "Optional (server key configured)";
-    vlmConfigHint.textContent = "Server API key available (fallback relay).";
-    vlmConfigHint.className = "cal-status";
-  } else {
-    vlmApiKeyEl.placeholder = "Paste key (saved on your device only)";
-    vlmConfigHint.textContent = "Enter your Gemini or OpenAI API key — saved only on your device.";
+      provider === "ollama" &&
+      window.location.hostname !== "localhost" &&
+      window.location.hostname !== "127.0.0.1"
+        ? `Direct browser → Ollama on YOUR device (${baseUrl}). Ensure OLLAMA_ORIGINS="*" is set.`
+        : `Direct browser → local runtime (${baseUrl}). Backend uninvolved.`;
+    vlmConfigHint.className = verifiedState === "err" ? "cal-status error" : "cal-status";
+  } else if (!rawKey) {
+    vlmApiKeyEl.placeholder = `Paste ${provider} key (${storageText})`;
+    byokStatusBadge.textContent = "Key Required";
+    byokStatusBadge.className = "status-pill moving";
+    vlmConfigHint.textContent = check.reason;
     vlmConfigHint.className = "cal-status error";
+  } else if (!check.valid) {
+    vlmApiKeyEl.placeholder = `Stored in ${storageText}`;
+    byokStatusBadge.textContent = "Invalid Format";
+    byokStatusBadge.className = "status-pill error";
+    vlmConfigHint.textContent = check.reason;
+    vlmConfigHint.className = "cal-status error";
+  } else if (verifiedState === "ok") {
+    byokStatusBadge.textContent = "Verified ✓";
+    byokStatusBadge.className = "status-pill confirmed";
+    vlmConfigHint.textContent = `Key verified in ${storageText}. Direct browser → ${provider} (backend uninvolved).`;
+    vlmConfigHint.className = "cal-status";
+  } else if (verifiedState === "err") {
+    byokStatusBadge.textContent = "Check Failed";
+    byokStatusBadge.className = "status-pill error";
+    vlmConfigHint.textContent = `Provider validation failed for current key in ${storageText}. Re-check key and click Validate & Test Key.`;
+    vlmConfigHint.className = "cal-status error";
+  } else {
+    vlmApiKeyEl.placeholder = `Stored in ${storageText}`;
+    byokStatusBadge.textContent = "Format Valid";
+    byokStatusBadge.className = "status-pill reading";
+    vlmConfigHint.textContent = `Key stored in ${storageText}. Direct browser execution ready (click Validate & Test Key to confirm with provider).`;
+    vlmConfigHint.className = "cal-status";
   }
 
   providerReadout.textContent = `Provider: ${provider} (${getEffectiveModel()})`;
@@ -323,7 +421,7 @@ function refreshProviderStatusHint(): void {
 
 function syncProviderInputs(): void {
   const provider = settings.provider;
-  vlmRouteModeEl.value = settings.routeMode;
+  keyStorageModeEl.value = settings.keyStorageMode;
   vlmProviderEl.value = provider;
 
   const defaults = serverConfig?.providers[provider];
@@ -333,7 +431,7 @@ function syncProviderInputs(): void {
   vlmBaseUrlEl.value = settings.baseUrls[provider] ?? defaults?.defaultBaseUrl ?? DEFAULT_PROVIDER_URLS[provider];
   vlmBaseUrlEl.placeholder = defaults?.defaultBaseUrl ?? DEFAULT_PROVIDER_URLS[provider];
 
-  vlmApiKeyEl.value = settings.rememberKey ? settings.apiKeys?.[provider] ?? "" : "";
+  vlmApiKeyEl.value = getActiveApiKey(provider);
   refreshProviderStatusHint();
 }
 
@@ -632,9 +730,7 @@ async function reconcileCameraSessions(): Promise<void> {
           provider: settings.provider,
           model: getEffectiveModel(),
           baseUrl: getEffectiveBaseUrl(),
-          apiKey: vlmApiKeyEl.value.trim() || undefined,
-          hasServerKey: hasServerEnvKey(settings.provider),
-          routeMode: settings.routeMode,
+          apiKey: vlmApiKeyEl.value.trim() || getActiveApiKey() || undefined,
           autoSendObs: settings.autoSendObs,
           autoSettle: settings.autoSettle,
           cardGate: settings.cardGate,
@@ -792,9 +888,7 @@ imageInput.addEventListener("change", () => {
         provider: settings.provider,
         model: getEffectiveModel(),
         baseUrl: getEffectiveBaseUrl(),
-        apiKey: vlmApiKeyEl.value.trim() || undefined,
-        hasServerKey: hasServerEnvKey(settings.provider),
-        routeMode: settings.routeMode,
+        apiKey: vlmApiKeyEl.value.trim() || getActiveApiKey() || undefined,
         publishToOverlay: settings.autoSendObs,
       });
       aiMsReadout.textContent = `AI: ${result.durationMs.toFixed(0)} ms`;
@@ -907,8 +1001,14 @@ autoSendObsEl.addEventListener("change", () => {
   saveSettings();
 });
 
-vlmRouteModeEl.addEventListener("change", () => {
-  settings.routeMode = vlmRouteModeEl.value === "server" ? "server" : "direct";
+keyStorageModeEl.addEventListener("change", () => {
+  const mode = keyStorageModeEl.value;
+  settings.keyStorageMode = mode === "session" || mode === "local" ? mode : "memory";
+  const currentKey = vlmApiKeyEl.value.trim();
+  if (currentKey) {
+    inMemoryApiKeys[settings.provider] = currentKey;
+  }
+  persistByokKeys();
   saveSettings();
   refreshProviderStatusHint();
 });
@@ -936,45 +1036,55 @@ vlmBaseUrlEl.addEventListener("input", () => {
 });
 
 vlmApiKeyEl.addEventListener("input", () => {
-  if (settings.rememberKey) {
-    settings.apiKeys = settings.apiKeys ?? {};
-    settings.apiKeys[settings.provider] = vlmApiKeyEl.value;
-    saveSettings();
-  }
-  refreshProviderStatusHint();
-});
-
-rememberKeyEl.addEventListener("change", () => {
-  settings.rememberKey = rememberKeyEl.checked;
-  if (settings.rememberKey) {
-    settings.apiKeys = settings.apiKeys ?? {};
-    settings.apiKeys[settings.provider] = vlmApiKeyEl.value;
+  const val = vlmApiKeyEl.value.trim();
+  if (val) {
+    inMemoryApiKeys[settings.provider] = val;
   } else {
-    settings.apiKeys = {};
+    delete inMemoryApiKeys[settings.provider];
   }
-  saveSettings();
+  persistByokKeys();
   refreshProviderStatusHint();
 });
 
 testAiBtn.addEventListener("click", async () => {
-  vlmConfigHint.textContent = "Testing connection...";
+  const provider = settings.provider;
+  const baseUrl = getEffectiveBaseUrl();
+  const key = vlmApiKeyEl.value.trim();
+  if (key) {
+    inMemoryApiKeys[provider] = key;
+    persistByokKeys();
+  }
+  vlmConfigHint.textContent = "Validating key & testing direct browser connection...";
   vlmConfigHint.className = "cal-status";
+  byokStatusBadge.textContent = "Testing...";
+  byokStatusBadge.className = "status-pill reading";
+
   const res = await testBrowserLlmConnection({
-    provider: settings.provider,
-    baseUrl: getEffectiveBaseUrl(),
-    apiKey: vlmApiKeyEl.value.trim() || undefined,
-    routeMode: settings.routeMode,
+    provider,
+    baseUrl,
+    apiKey: key || undefined,
   });
+  verifiedKeySignatures.set(getKeySignature(provider, baseUrl, key), res.ok ? "ok" : "err");
+  refreshProviderStatusHint();
   vlmConfigHint.textContent = res.message;
   vlmConfigHint.className = res.ok ? "cal-status" : "cal-status error";
 });
 
 clearKeysBtn.addEventListener("click", () => {
-  settings.apiKeys = {};
+  for (const k of Object.keys(inMemoryApiKeys) as VlmProvider[]) {
+    delete inMemoryApiKeys[k];
+  }
+  verifiedKeySignatures.clear();
   vlmApiKeyEl.value = "";
-  saveSettings();
+  try {
+    sessionStorage.removeItem(SESSION_BYOK_KEY);
+    localStorage.removeItem(LOCAL_BYOK_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+  persistByokKeys();
   refreshProviderStatusHint();
-  vlmConfigHint.textContent = "Cleared all API keys stored in this browser.";
+  vlmConfigHint.textContent = "Cleared all BYOK API keys from browser memory and web storage.";
 });
 
 motionSensitivityEl.addEventListener("change", () => {
@@ -1031,7 +1141,7 @@ void (async () => {
   obsFourColorEl.checked = settings.obsConfig.fourColor;
   obsShowBacksEl.checked = settings.obsConfig.showFoldedBacks;
   motionSensitivityEl.value = settings.sensitivity;
-  rememberKeyEl.checked = settings.rememberKey;
+  keyStorageModeEl.value = settings.keyStorageMode;
   await refreshObsToken();
   updateOverlayLinks();
 
@@ -1039,9 +1149,6 @@ void (async () => {
     const [cfgRes, tplRes] = await Promise.all([fetch("/api/vlm/config"), fetch("/api/templates")]);
     if (cfgRes.ok) {
       serverConfig = (await cfgRes.json()) as VlmConfigSummary;
-      if (!localStorage.getItem(STORAGE_KEY)) {
-        settings.provider = serverConfig.defaultProvider;
-      }
     }
     if (tplRes.ok) {
       const payload = (await tplRes.json()) as TemplatePayload;
