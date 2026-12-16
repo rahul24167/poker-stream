@@ -17,6 +17,7 @@ export interface CardGateFrameSignal {
   hasCorner: boolean;
   acceptedCount: number;
   shapeCount: number;
+  candidateCount: number;
   maxConfidence: number;
   score: number;
   mad: number;
@@ -32,10 +33,10 @@ export interface CardGateStepResult {
 
 export function createDefaultCardGateConfig(): CardGateConfig {
   return {
-    burstWindowMs: 450,
-    cooldownMs: 2500,
+    burstWindowMs: 240,
+    cooldownMs: 1200,
     minHitsToStart: 2,
-    clearFramesToRearm: 2,
+    clearFramesToRearm: 1,
   };
 }
 
@@ -62,9 +63,9 @@ export function evaluateCvPredictions(
   frameHeight?: number
 ): CardGateFrameSignal {
   const plausible = predictions.filter((p) => isPlausibleCorner(p, frameWidth, frameHeight));
-  const accepted = plausible.filter((p) => p.accepted && p.confidence >= 0.62);
+  const accepted = plausible.filter((p) => p.accepted && p.confidence >= 0.58);
   const shapeMatched = plausible.filter(
-    (p) => !p.accepted && p.rankScore >= 0.5 && p.suitScore >= 0.55 && p.confidence >= 0.55
+    (p) => !p.accepted && p.rankScore >= 0.45 && p.suitScore >= 0.48 && p.confidence >= 0.48
   );
 
   let maxConfidence = 0;
@@ -75,19 +76,23 @@ export function evaluateCvPredictions(
     if (p.confidence > maxConfidence) maxConfidence = p.confidence;
   }
 
-  // Require either a confident accepted corner (>=0.62) or at least 2 shape-matched corners
-  const hasCorner = accepted.length >= 1 || shapeMatched.length >= 2;
+  // Require either an accepted corner (>=0.58), 2 shape-matched corners, or 1 clear shape corner (>=0.50)
+  const hasCorner =
+    accepted.length >= 1 ||
+    shapeMatched.length >= 2 ||
+    (shapeMatched.length === 1 && shapeMatched[0].confidence >= 0.5);
   const score = hasCorner
     ? accepted.length * 2.5 +
-      shapeMatched.length * 1.2 +
+      shapeMatched.length * 1.3 +
       maxConfidence * 1.5 -
-      Math.min(Math.max(mad, 0), 15) * 0.04
+      Math.min(Math.max(mad, 0), 15) * 0.03
     : 0;
 
   return {
     hasCorner,
     acceptedCount: accepted.length,
     shapeCount: shapeMatched.length,
+    candidateCount: plausible.length,
     maxConfidence,
     score,
     mad,
@@ -103,6 +108,7 @@ export function evaluateCvPredictions(
 export class CardCornerGate {
   private state: CardGateState = "watching";
   private hitStreak = 0;
+  private pendingSingleHit = false;
   private clearStreak = 0;
   private dropFrames = 0;
   private burstStartMs = 0;
@@ -115,6 +121,7 @@ export class CardCornerGate {
   public reset(): void {
     this.state = "watching";
     this.hitStreak = 0;
+    this.pendingSingleHit = false;
     this.clearStreak = 0;
     this.dropFrames = 0;
     this.burstStartMs = 0;
@@ -132,17 +139,20 @@ export class CardCornerGate {
     nowMs: number,
     canTrigger = true
   ): CardGateStepResult {
-    if (signal.mad >= 2.2) {
+    if (signal.mad >= 1.4) {
       this.lastMotionMs = nowMs;
     }
 
     if (this.state === "watching") {
-      const hadRecentMotion = nowMs - this.lastMotionMs <= 2000;
+      const hadRecentMotion = nowMs - this.lastMotionMs <= 2200;
       if (signal.hasCorner && hadRecentMotion) {
         this.hitStreak++;
-        const strongImmediate = signal.acceptedCount >= 1 && signal.maxConfidence >= 0.72;
+        const strongImmediate =
+          (signal.acceptedCount >= 1 && signal.maxConfidence >= 0.65) ||
+          (signal.shapeCount >= 1 && signal.mad >= 1.8);
         if (strongImmediate || this.hitStreak >= this.cfg.minHitsToStart) {
           this.state = "bursting";
+          this.pendingSingleHit = false;
           this.burstStartMs = nowMs;
           this.bestScore = signal.score;
           this.dropFrames = 0;
@@ -154,9 +164,27 @@ export class CardCornerGate {
             signal,
           };
         }
+        this.pendingSingleHit = true;
+        this.bestScore = signal.score;
         return {
           state: this.state,
           shouldTrigger: false,
+          captureBest: true,
+          resetBest: false,
+          signal,
+        };
+      }
+
+      if (this.pendingSingleHit && hadRecentMotion && canTrigger) {
+        this.pendingSingleHit = false;
+        this.hitStreak = 0;
+        this.state = "cooldown";
+        this.lastTriggerMs = nowMs;
+        this.bestScore = -Infinity;
+        this.clearStreak = 1;
+        return {
+          state: this.state,
+          shouldTrigger: true,
           captureBest: false,
           resetBest: false,
           signal,
@@ -164,6 +192,7 @@ export class CardCornerGate {
       }
 
       this.hitStreak = 0;
+      this.pendingSingleHit = false;
       return {
         state: this.state,
         shouldTrigger: false,

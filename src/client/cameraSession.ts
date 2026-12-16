@@ -2,7 +2,8 @@ import { SUIT_UNICODE, createDefaultConfig } from "../cv/config.js";
 import { analyzeFrame } from "../cv/pipeline.js";
 import type { CardRecognizer } from "../cv/recognizer.js";
 import type { Box, RgbaFrame } from "../cv/types.js";
-import { CardCornerGate, evaluateCvPredictions, type CardGateStepResult } from "../vlm/cardGate.js";
+import { CardCornerGate, evaluateCvPredictions, type CardGateFrameSignal, type CardGateStepResult } from "../vlm/cardGate.js";
+import { RollingFrameBuffer } from "../vlm/frameBuffer.js";
 import {
   DEFAULT_BROWSER_QUALITY_CONFIG,
   assessBrowserCropQuality,
@@ -122,6 +123,7 @@ export class BrowserCameraSession {
   private readonly cvCfg = createDefaultConfig();
   private readonly motionDetector = new PeelMotionDetector();
   private readonly cardGate = new CardCornerGate();
+  private readonly frameBuffer = new RollingFrameBuffer(18, 1800);
   private readonly callbacks: CameraSessionCallbacks;
   private readonly ui: CameraTileElements;
 
@@ -148,6 +150,9 @@ export class BrowserCameraSession {
   private lastFrameTime = performance.now();
   private lastMotionEvalMs = -Infinity;
   private lastCvEvalMs = -Infinity;
+  private lastActivityMs = -Infinity;
+  private peelEpisodeStartMs: number | null = null;
+  private lastGateTriggerMs = -Infinity;
   private lastCardRoi: Box | null = null;
   private lastCapturedPreview: CapturedPreviewInfo | null = null;
   private shadowBoost = 0;
@@ -172,7 +177,15 @@ export class BrowserCameraSession {
     shouldTrigger: false,
     captureBest: false,
     resetBest: false,
-    signal: { hasCorner: false, acceptedCount: 0, shapeCount: 0, maxConfidence: 0, score: 0, mad: 0 },
+    signal: {
+      hasCorner: false,
+      acceptedCount: 0,
+      shapeCount: 0,
+      candidateCount: 0,
+      maxConfidence: 0,
+      score: 0,
+      mad: 0,
+    },
   };
 
   constructor(
@@ -220,26 +233,26 @@ export class BrowserCameraSession {
 
   public applySensitivity(level: MotionSensitivity): void {
     if (level === "sensitive") {
-      this.motionDetector.cfg.motionStartMad = 2.8;
-      this.motionDetector.cfg.motionStopMad = 2.4;
+      this.motionDetector.cfg.motionStartMad = 2.2;
+      this.motionDetector.cfg.motionStopMad = 1.9;
       this.motionDetector.cfg.minMotionFrames = 1;
-      this.motionDetector.cfg.settleFrames = 4;
-      this.motionDetector.cfg.settleMs = 280;
-      this.motionDetector.cfg.minCooldownMs = 2000;
+      this.motionDetector.cfg.settleFrames = 2;
+      this.motionDetector.cfg.settleMs = 140;
+      this.motionDetector.cfg.minCooldownMs = 1200;
     } else if (level === "strict") {
-      this.motionDetector.cfg.motionStartMad = 5.0;
-      this.motionDetector.cfg.motionStopMad = 3.3;
-      this.motionDetector.cfg.minMotionFrames = 2;
-      this.motionDetector.cfg.settleFrames = 7;
-      this.motionDetector.cfg.settleMs = 500;
-      this.motionDetector.cfg.minCooldownMs = 3500;
-    } else {
-      this.motionDetector.cfg.motionStartMad = 3.6;
-      this.motionDetector.cfg.motionStopMad = 2.9;
+      this.motionDetector.cfg.motionStartMad = 4.2;
+      this.motionDetector.cfg.motionStopMad = 3.0;
       this.motionDetector.cfg.minMotionFrames = 2;
       this.motionDetector.cfg.settleFrames = 5;
-      this.motionDetector.cfg.settleMs = 350;
-      this.motionDetector.cfg.minCooldownMs = 2500;
+      this.motionDetector.cfg.settleMs = 320;
+      this.motionDetector.cfg.minCooldownMs = 2200;
+    } else {
+      this.motionDetector.cfg.motionStartMad = 2.8;
+      this.motionDetector.cfg.motionStopMad = 2.3;
+      this.motionDetector.cfg.minMotionFrames = 1;
+      this.motionDetector.cfg.settleFrames = 3;
+      this.motionDetector.cfg.settleMs = 200;
+      this.motionDetector.cfg.minCooldownMs = 1500;
     }
   }
 
@@ -251,6 +264,7 @@ export class BrowserCameraSession {
           deviceId: { exact: this.deviceId },
           width: { ideal: 1280 },
           height: { ideal: 720 },
+          frameRate: { ideal: 30 },
         },
         audio: false,
       });
@@ -397,6 +411,10 @@ export class BrowserCameraSession {
     this.prevMotionFrame = null;
     this.lastMotionEvalMs = -Infinity;
     this.lastCvEvalMs = -Infinity;
+    this.lastActivityMs = -Infinity;
+    this.peelEpisodeStartMs = null;
+    this.lastGateTriggerMs = -Infinity;
+    this.frameBuffer.clear();
     this.motionDetector.reset();
     this.cardGate.reset();
   }
@@ -621,7 +639,7 @@ export class BrowserCameraSession {
         const useGate = cfg.cardGate && this.callbacks.getRecognizer() !== null;
         const isDup = isDuplicateVideoFrame(this.prevMotionFrame, this.lastFrame);
 
-        if (!isDup || now - this.lastMotionEvalMs >= 120) {
+        if (!isDup || now - this.lastMotionEvalMs >= 90) {
           this.lastMotionEvalMs = now;
           if (!isDup) {
             this.prevMotionFrame = cloneFrame(this.lastFrame);
@@ -630,22 +648,53 @@ export class BrowserCameraSession {
             this.lastFrame,
             this.roiNorm,
             now,
-            !this.isIdentifying && !useGate
+            !this.isIdentifying
           );
           this.ui.madText.textContent = `MAD ${this.lastMotionStep.mad.toFixed(1)}`;
 
-          if (!useGate) {
-            if (this.lastMotionStep.state === "moving" || this.lastMotionStep.state === "idle") {
-              this.bestCandidateFrame = null;
-              this.bestCandidateScore = -1;
-            } else if (this.lastMotionStep.state === "settling" || this.lastMotionStep.shouldTrigger) {
-              this.recordBestQualityCandidate(this.lastFrame);
+          if (
+            this.lastMotionStep.state === "moving" ||
+            this.lastMotionStep.mad >= this.motionDetector.cfg.motionStartMad
+          ) {
+            this.lastActivityMs = now;
+            if (this.peelEpisodeStartMs === null) {
+              this.peelEpisodeStartMs = now;
             }
+          } else if (
+            (this.lastMotionStep.state === "idle" || this.lastMotionStep.state === "settled") &&
+            !this.lastMotionStep.shouldTrigger
+          ) {
+            this.peelEpisodeStartMs = null;
+          }
+
+          if (
+            !useGate &&
+            (this.lastMotionStep.state === "idle" || this.lastMotionStep.state === "settled") &&
+            !this.lastMotionStep.shouldTrigger
+          ) {
+            this.bestCandidateFrame = null;
+            this.bestCandidateScore = -1;
+          } else if (
+            !useGate &&
+            (this.lastMotionStep.state === "moving" ||
+              this.lastMotionStep.state === "settling" ||
+              this.lastMotionStep.shouldTrigger)
+          ) {
+            this.recordBestQualityCandidate(this.lastFrame);
           }
         }
 
-        if (useGate && now - this.lastCvEvalMs >= 140) {
+        const activePeel =
+          this.lastMotionStep.state === "moving" ||
+          this.lastMotionStep.state === "settling" ||
+          this.lastGateStep.state === "bursting" ||
+          now - this.lastActivityMs <= 1200;
+        const cvIntervalMs = activePeel ? 35 : 110;
+        let cvRanThisTick = false;
+
+        if (useGate && (!isDup && now - this.lastCvEvalMs >= cvIntervalMs)) {
           this.lastCvEvalMs = now;
+          cvRanThisTick = true;
           this.lastGateStep = this.evaluateCardGate(this.lastFrame, this.lastMotionStep.mad, now);
           if (this.lastGateStep.resetBest) {
             this.bestCandidateFrame = null;
@@ -653,6 +702,22 @@ export class BrowserCameraSession {
           } else if (this.lastGateStep.captureBest) {
             this.recordBestQualityCandidate(this.lastFrame);
           }
+        }
+
+        if (!isDup || this.frameBuffer.size() === 0) {
+          const roi = computeRoiRect(this.lastFrame.width, this.lastFrame.height, this.roiNorm);
+          const quality = assessBrowserCropQuality(this.lastFrame, roi, this.getQualityConfig());
+          const sig: CardGateFrameSignal | null = cvRanThisTick ? this.lastGateStep.signal : null;
+          this.frameBuffer.push({
+            frame: cloneFrame(this.lastFrame),
+            timestampMs: now,
+            mad: this.lastMotionStep.mad,
+            quality,
+            candidateCount: sig?.candidateCount ?? 0,
+            acceptedCount: sig?.acceptedCount ?? 0,
+            shapeCount: sig?.shapeCount ?? 0,
+            cvScore: sig?.score ?? 0,
+          });
         }
 
         if (!this.isIdentifying) {
@@ -675,17 +740,38 @@ export class BrowserCameraSession {
         this.renderCanvas();
 
         if (useGate && this.lastGateStep.shouldTrigger && !this.isIdentifying) {
-          const best = this.bestCandidateFrame ?? this.lastFrame;
+          const winStart = (this.peelEpisodeStartMs ?? now - 600) - 160;
+          const buffered = this.frameBuffer.selectBestInWindow(winStart, now);
+          const best = buffered?.entry.frame ?? this.bestCandidateFrame ?? this.lastFrame;
           this.lastGateStep = { ...this.lastGateStep, shouldTrigger: false };
+          this.lastMotionStep = { ...this.lastMotionStep, shouldTrigger: false };
+          this.lastGateTriggerMs = now;
+          this.peelEpisodeStartMs = null;
           this.bestCandidateFrame = null;
           this.bestCandidateScore = -1;
           void this.submitFrame("card visible", best);
-        } else if (!useGate && cfg.autoSettle && this.lastMotionStep.shouldTrigger && !this.isIdentifying) {
-          const best = this.bestCandidateFrame ?? this.lastFrame;
+        } else if (this.lastMotionStep.shouldTrigger && !this.isIdentifying) {
+          const winStart = (this.peelEpisodeStartMs ?? now - 900) - 160;
+          const buffered = this.frameBuffer.selectBestInWindow(winStart, now);
+          const episodeStart = this.peelEpisodeStartMs ?? now;
           this.lastMotionStep = { ...this.lastMotionStep, shouldTrigger: false };
-          this.bestCandidateFrame = null;
-          this.bestCandidateScore = -1;
-          void this.submitFrame("peel settled", best);
+          this.peelEpisodeStartMs = null;
+
+          if (!useGate && cfg.autoSettle) {
+            const best = buffered?.entry.frame ?? this.bestCandidateFrame ?? this.lastFrame;
+            this.bestCandidateFrame = null;
+            this.bestCandidateScore = -1;
+            void this.submitFrame("peel settled", best);
+          } else if (
+            useGate &&
+            cfg.autoSettle &&
+            this.lastGateTriggerMs < episodeStart &&
+            buffered?.hasCardEvidence
+          ) {
+            this.bestCandidateFrame = null;
+            this.bestCandidateScore = -1;
+            void this.submitFrame("fast peel", buffered.entry.frame);
+          }
         }
       }
     }

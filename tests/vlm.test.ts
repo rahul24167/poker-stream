@@ -4,6 +4,7 @@ import { identifyCardsWithVlm, parseImageBase64Payload } from "../src/server/vlm
 import { executeDirectVlmIdentify } from "../src/vlm/clientCore.js";
 import { validateByokKeyFormat } from "../src/client/directRecognition.js";
 import { CardCornerGate, evaluateCvPredictions } from "../src/vlm/cardGate.js";
+import { RollingFrameBuffer } from "../src/vlm/frameBuffer.js";
 import {
   assessBrowserCropQuality,
   enhanceLowLightRgbaInPlace,
@@ -280,6 +281,101 @@ describe("CardCornerGate", () => {
       captureBest: false,
       shouldTrigger: true,
     });
+  });
+
+  it("captures single-frame shape-only rapid peel followed immediately by card drop", () => {
+    const gate = new CardCornerGate();
+    // Single tilted/shadowed corner (rankScore=0.50, suitScore=0.52, conf=0.53) during gentle motion
+    const singleShape = evaluateCvPredictions([makePred(false, 0.5, 0.52, 0.53)], 1.6);
+    expect(singleShape.hasCorner).toBe(true);
+
+    const hit1 = gate.update(singleShape, 100);
+    expect(hit1.captureBest).toBe(true);
+
+    // Next check after 80ms sees cards already dropped flat back down
+    const dropped = evaluateCvPredictions([], 4.0);
+    const hit2 = gate.update(dropped, 180);
+    expect(hit2.shouldTrigger).toBe(true);
+    expect(hit2.state).toBe("cooldown");
+  });
+});
+
+describe("RollingFrameBuffer", () => {
+  it("selects the exposed card apex frame over post-drop settled frames and ignores empty dark motion", () => {
+    const buf = new RollingFrameBuffer(10, 1500);
+    const calmBase = makeSolidFrame(100, 80, 35);
+    const exposedApex = makeSolidFrame(100, 80, 35, { x0: 25, y0: 20, x1: 85, y1: 65, luma: 230 });
+    for (let y = 30; y < 55; y++) {
+      for (let x = 40; x < 46; x++) {
+        const p = (y * exposedApex.width + x) * 4;
+        exposedApex.data[p] = 15;
+        exposedApex.data[p + 1] = 15;
+        exposedApex.data[p + 2] = 15;
+      }
+    }
+    const postDropFlat = makeSolidFrame(100, 80, 36);
+
+    buf.push({
+      frame: calmBase,
+      timestampMs: 100,
+      mad: 0.4,
+      quality: assessBrowserCropQuality(calmBase),
+      candidateCount: 0,
+      acceptedCount: 0,
+      shapeCount: 0,
+      cvScore: 0,
+    });
+    buf.push({
+      frame: exposedApex,
+      timestampMs: 220,
+      mad: 8.5,
+      quality: assessBrowserCropQuality(exposedApex),
+      candidateCount: 1,
+      acceptedCount: 0,
+      shapeCount: 0,
+      cvScore: 0,
+    });
+    buf.push({
+      frame: postDropFlat,
+      timestampMs: 360,
+      mad: 1.0,
+      quality: assessBrowserCropQuality(postDropFlat),
+      candidateCount: 0,
+      acceptedCount: 0,
+      shapeCount: 0,
+      cvScore: 0,
+    });
+
+    const selected = buf.selectBestInWindow(180, 380);
+    expect(selected).not.toBeNull();
+    expect(selected!.hasCardEvidence).toBe(true);
+    expect(selected!.entry.timestampMs).toBe(220);
+
+    // Pure dark hand wave with zero white card delta or candidates sets hasCardEvidence = false
+    const emptyBuf = new RollingFrameBuffer(10, 1500);
+    const darkHand = makeSolidFrame(100, 80, 55);
+    emptyBuf.push({
+      frame: calmBase,
+      timestampMs: 100,
+      mad: 0.3,
+      quality: assessBrowserCropQuality(calmBase),
+      candidateCount: 0,
+      acceptedCount: 0,
+      shapeCount: 0,
+      cvScore: 0,
+    });
+    emptyBuf.push({
+      frame: darkHand,
+      timestampMs: 200,
+      mad: 9.0,
+      quality: assessBrowserCropQuality(darkHand),
+      candidateCount: 0,
+      acceptedCount: 0,
+      shapeCount: 0,
+      cvScore: 0,
+    });
+    const noCardSel = emptyBuf.selectBestInWindow(160, 250);
+    expect(noCardSel!.hasCardEvidence).toBe(false);
   });
 });
 
