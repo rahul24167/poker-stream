@@ -154,7 +154,7 @@ export class PeelMotionDetector {
       diffSum += Math.abs(currGrid[i] - this.prevGrid[i]);
       const bgD = Math.abs(currGrid[i] - this.bgGrid[i]);
       bgDiffSum += bgD;
-      if (bgD >= 15) changedCells++;
+      if (bgD >= 20) changedCells++;
     }
     const mad = diffSum / gridLen;
     const bgDiffMad = bgDiffSum / gridLen;
@@ -169,7 +169,7 @@ export class PeelMotionDetector {
       this.cfg.motionStopMad,
       Math.min(4.0, this.noiseFloorMad * 1.35)
     );
-    const isForegroundMotion = changedFraction >= 0.045 || bgDiffMad >= 3.0;
+    const isForegroundMotion = changedFraction >= 0.05 || bgDiffMad >= 3.8;
 
     const minMotionFrames = Math.max(1, this.cfg.minMotionFrames ?? 1);
     const settleMs = Math.max(0, this.cfg.settleMs ?? 0);
