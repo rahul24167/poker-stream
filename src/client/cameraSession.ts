@@ -3,7 +3,12 @@ import { analyzeFrame } from "../cv/pipeline.js";
 import type { CardRecognizer } from "../cv/recognizer.js";
 import type { Box, RgbaFrame } from "../cv/types.js";
 import { CardCornerGate, evaluateCvPredictions, type CardGateStepResult } from "../vlm/cardGate.js";
-import { assessBrowserCropQuality, type BrowserQualityMetrics } from "../vlm/frameQuality.js";
+import {
+  DEFAULT_BROWSER_QUALITY_CONFIG,
+  assessBrowserCropQuality,
+  enhanceLowLightRgbaInPlace,
+  type BrowserQualityMetrics,
+} from "../vlm/frameQuality.js";
 import {
   PeelMotionDetector,
   computeRoiRect,
@@ -39,6 +44,11 @@ export interface CameraTileElements {
   identifyBtn: HTMLButtonElement;
   resetBtn: HTMLButtonElement;
   freezeBtn: HTMLButtonElement;
+  shadowSlider: HTMLInputElement;
+  shadowValueEl: HTMLSpanElement;
+  hwBrightSlider: HTMLInputElement;
+  hwBrightValueEl: HTMLSpanElement;
+  torchBtn: HTMLButtonElement;
 }
 
 export interface CapturedPreviewInfo {
@@ -62,6 +72,7 @@ export interface CameraSessionCallbacks {
   onError: (seatId: string, message: string) => void;
   onInspectCapture?: (info: CapturedPreviewInfo) => void;
   onCaptureUpdated?: (info: CapturedPreviewInfo) => void;
+  onLightingChange?: (deviceId: string, shadowBoost: number, hwBrightness?: number) => void;
 }
 
 const DEFAULT_PEEL_ROI: [number, number, number, number] = [0.15, 0.35, 0.85, 0.98];
@@ -139,6 +150,11 @@ export class BrowserCameraSession {
   private lastCvEvalMs = -Infinity;
   private lastCardRoi: Box | null = null;
   private lastCapturedPreview: CapturedPreviewInfo | null = null;
+  private shadowBoost = 0;
+  private hwBrightness: number | undefined = undefined;
+  private hasHwBrightness = false;
+  private hasTorch = false;
+  private torchOn = false;
 
   private isDrawingRoi = false;
   private dragStart: { x: number; y: number } | null = null;
@@ -168,6 +184,8 @@ export class BrowserCameraSession {
       playerName: string;
       roiNorm: [number, number, number, number] | null;
       sensitivity: MotionSensitivity;
+      shadowBoost?: number;
+      hwBrightness?: number;
     },
     ui: CameraTileElements,
     callbacks: CameraSessionCallbacks
@@ -178,8 +196,13 @@ export class BrowserCameraSession {
     this.cameraId = opts.cameraId;
     this.playerName = opts.playerName;
     this.roiNorm = opts.roiNorm ? [...opts.roiNorm] : [...DEFAULT_PEEL_ROI];
+    this.shadowBoost = Math.max(0, Math.min(100, Math.round(opts.shadowBoost ?? 0)));
+    this.hwBrightness = typeof opts.hwBrightness === "number" ? opts.hwBrightness : undefined;
     this.ui = ui;
     this.callbacks = callbacks;
+
+    this.ui.shadowSlider.value = String(this.shadowBoost);
+    this.ui.shadowValueEl.textContent = `${this.shadowBoost}%`;
 
     this.videoEl = document.createElement("video");
     this.videoEl.autoplay = true;
@@ -233,6 +256,7 @@ export class BrowserCameraSession {
       });
       this.videoEl.srcObject = this.stream;
       await this.videoEl.play();
+      await this.initHardwareLightingControls();
       this.connected = true;
       this.lastError = null;
       this.isFrozen = false;
@@ -262,7 +286,100 @@ export class BrowserCameraSession {
     this.connected = false;
   }
 
+  private getVideoTrack(): MediaStreamTrack | null {
+    return this.stream?.getVideoTracks()?.[0] ?? null;
+  }
+
+  private async initHardwareLightingControls(): Promise<void> {
+    this.hasTorch = false;
+    this.torchOn = false;
+    this.hasHwBrightness = false;
+
+    this.ui.torchBtn.disabled = true;
+    this.ui.torchBtn.classList.remove("active-mode");
+    this.ui.torchBtn.textContent = "🔦 Flash";
+    this.ui.torchBtn.title = "No LED flash on this camera — use Shadow Lift or Cam Bright";
+
+    this.ui.hwBrightSlider.disabled = true;
+    this.ui.hwBrightValueEl.textContent = "N/A";
+
+    const track = this.getVideoTrack();
+    if (!track || typeof track.getCapabilities !== "function") return;
+
+    let caps: Record<string, unknown> = {};
+    let curSettings: Record<string, unknown> = {};
+    try {
+      caps = (track.getCapabilities() ?? {}) as unknown as Record<string, unknown>;
+      curSettings =
+        typeof track.getSettings === "function"
+          ? ((track.getSettings() ?? {}) as unknown as Record<string, unknown>)
+          : {};
+    } catch {
+      return;
+    }
+
+    if (caps.torch === true) {
+      this.hasTorch = true;
+      this.ui.torchBtn.disabled = false;
+      this.ui.torchBtn.title = "Toggle camera LED flashlight";
+    }
+
+    const brightCap = caps.brightness as
+      | { min?: number; max?: number; step?: number }
+      | undefined;
+    if (
+      brightCap &&
+      typeof brightCap.min === "number" &&
+      typeof brightCap.max === "number" &&
+      brightCap.max > brightCap.min
+    ) {
+      this.hasHwBrightness = true;
+      const step = typeof brightCap.step === "number" && brightCap.step > 0 ? brightCap.step : 1;
+      const currentVal =
+        typeof curSettings.brightness === "number" ? curSettings.brightness : brightCap.min;
+      const desired =
+        this.hwBrightness !== undefined
+          ? Math.max(brightCap.min, Math.min(brightCap.max, this.hwBrightness))
+          : currentVal;
+
+      this.ui.hwBrightSlider.min = String(brightCap.min);
+      this.ui.hwBrightSlider.max = String(brightCap.max);
+      this.ui.hwBrightSlider.step = String(step);
+      this.ui.hwBrightSlider.value = String(desired);
+      this.ui.hwBrightSlider.disabled = false;
+      this.ui.hwBrightValueEl.textContent = String(desired);
+
+      if (this.hwBrightness !== undefined && desired !== currentVal) {
+        await this.applyTrackConstraint({ brightness: desired });
+      } else {
+        this.hwBrightness = desired;
+      }
+    }
+  }
+
+  private async applyTrackConstraint(advancedEntry: Record<string, unknown>): Promise<boolean> {
+    const track = this.getVideoTrack();
+    if (!track || typeof track.applyConstraints !== "function") return false;
+    try {
+      await track.applyConstraints({
+        advanced: [advancedEntry as MediaTrackConstraintSet],
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private stopStreamOnly(): void {
+    if (this.torchOn) {
+      this.torchOn = false;
+      void this.applyTrackConstraint({ torch: false });
+    }
+    this.hasTorch = false;
+    this.hasHwBrightness = false;
+    this.ui.torchBtn.disabled = true;
+    this.ui.torchBtn.classList.remove("active-mode");
+    this.ui.hwBrightSlider.disabled = true;
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
@@ -399,6 +516,38 @@ export class BrowserCameraSession {
         inspectCapture();
       }
     });
+
+    this.ui.shadowSlider.addEventListener("input", () => {
+      const val = Number(this.ui.shadowSlider.value);
+      this.shadowBoost = Number.isFinite(val) ? Math.max(0, Math.min(100, Math.round(val))) : 0;
+      this.ui.shadowValueEl.textContent = `${this.shadowBoost}%`;
+      this.callbacks.onLightingChange?.(this.deviceId, this.shadowBoost, this.hwBrightness);
+      this.renderCanvas();
+    });
+
+    this.ui.hwBrightSlider.addEventListener("input", () => {
+      if (!this.hasHwBrightness) return;
+      const val = Number(this.ui.hwBrightSlider.value);
+      if (!Number.isFinite(val)) return;
+      this.hwBrightness = val;
+      this.ui.hwBrightValueEl.textContent = String(val);
+      this.callbacks.onLightingChange?.(this.deviceId, this.shadowBoost, val);
+      void this.applyTrackConstraint({ brightness: val });
+    });
+
+    this.ui.torchBtn.addEventListener("click", () => {
+      if (!this.hasTorch) return;
+      const next = !this.torchOn;
+      void this.applyTrackConstraint({ torch: next }).then((ok) => {
+        if (!ok) {
+          this.ui.notesText.textContent = "Camera rejected flashlight toggle.";
+          return;
+        }
+        this.torchOn = next;
+        this.ui.torchBtn.classList.toggle("active-mode", next);
+        this.ui.torchBtn.textContent = next ? "🔦 Flash On" : "🔦 Flash";
+      });
+    });
   }
 
   private setBadge(label: string, kind: "idle" | "moving" | "reading" | "confirmed" | "error"): void {
@@ -436,6 +585,9 @@ export class BrowserCameraSession {
     }
     this.cvCtx.drawImage(this.workCanvas, roi.x, roi.y, roi.w, roi.h, 0, 0, outW, outH);
     const imgData = this.cvCtx.getImageData(0, 0, outW, outH);
+    if (this.shadowBoost > 0) {
+      enhanceLowLightRgbaInPlace(imgData.data, this.shadowBoost);
+    }
     const res = analyzeFrame({ width: outW, height: outH, data: imgData.data }, this.cvCfg, recognizer);
     const signal = evaluateCvPredictions(res.predictions, mad, outW, outH);
     return this.cardGate.update(signal, nowMs, !this.isIdentifying);
@@ -540,9 +692,20 @@ export class BrowserCameraSession {
     this.rafId = requestAnimationFrame(() => this.loop());
   }
 
+  private getQualityConfig() {
+    if (this.shadowBoost <= 0) return DEFAULT_BROWSER_QUALITY_CONFIG;
+    return {
+      ...DEFAULT_BROWSER_QUALITY_CONFIG,
+      minBrightness: Math.max(
+        16,
+        DEFAULT_BROWSER_QUALITY_CONFIG.minBrightness - Math.round(this.shadowBoost * 0.24)
+      ),
+    };
+  }
+
   private recordBestQualityCandidate(frame: RgbaFrame): void {
     const roi = computeRoiRect(frame.width, frame.height, this.roiNorm);
-    const q = assessBrowserCropQuality(frame, roi);
+    const q = assessBrowserCropQuality(frame, roi, this.getQualityConfig());
     if (q.overallScore > this.bestCandidateScore) {
       this.bestCandidateScore = q.overallScore;
       this.bestCandidateFrame = cloneFrame(frame);
@@ -557,7 +720,7 @@ export class BrowserCameraSession {
     const src = frameOverride ?? this.lastFrame;
     if (!src) return null;
     const roi = computeRoiRect(src.width, src.height, this.roiNorm);
-    const quality = assessBrowserCropQuality(src, roi);
+    const quality = assessBrowserCropQuality(src, roi, this.getQualityConfig());
 
     const cfg = this.callbacks.getConfig();
     if (this.workCanvas.width !== src.width || this.workCanvas.height !== src.height) {
@@ -576,6 +739,11 @@ export class BrowserCameraSession {
     this.cropCanvas.width = outW;
     this.cropCanvas.height = outH;
     this.cropCtx.drawImage(this.workCanvas, roi.x, roi.y, roi.w, roi.h, 0, 0, outW, outH);
+    if (this.shadowBoost > 0) {
+      const cropImg = this.cropCtx.getImageData(0, 0, outW, outH);
+      enhanceLowLightRgbaInPlace(cropImg.data, this.shadowBoost);
+      this.cropCtx.putImageData(cropImg, 0, 0);
+    }
 
     this.ui.cropCanvas.width = outW;
     this.ui.cropCanvas.height = outH;
@@ -711,6 +879,9 @@ export class BrowserCameraSession {
     }
     const imgData = this.stageCtx.createImageData(frame.width, frame.height);
     imgData.data.set(frame.data);
+    if (this.shadowBoost > 0) {
+      enhanceLowLightRgbaInPlace(imgData.data, this.shadowBoost);
+    }
     this.stageCtx.putImageData(imgData, 0, 0);
 
     if (this.roiNorm !== null) {

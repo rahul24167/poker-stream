@@ -590,6 +590,56 @@ input[type="number"] {
   gap: 8px;
 }
 
+.cam-lighting-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  background: #101622;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.cam-light-ctrl {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 140px;
+  min-width: 0;
+}
+
+.cam-light-ctrl span:first-child {
+  white-space: nowrap;
+  color: var(--text);
+  font-weight: 500;
+}
+
+.cam-light-ctrl input[type="range"] {
+  flex: 1;
+  min-width: 60px;
+  accent-color: var(--blue);
+  cursor: pointer;
+}
+
+.cam-light-ctrl input[type="range"]:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.cam-light-ctrl span:last-child {
+  min-width: 32px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.torch-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .cam-tile-footer {
   display: grid;
   grid-template-columns: 116px 1fr;

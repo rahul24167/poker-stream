@@ -23,6 +23,61 @@ export const DEFAULT_BROWSER_QUALITY_CONFIG: BrowserQualityConfig = {
   maxBrightness: 245,
 };
 
+let cachedShadowBoost = -1;
+let cachedRatioLut: Float32Array | null = null;
+
+/**
+ * Build a 256-entry luminance scaling LUT that lifts shadowed card areas
+ * while anchoring dark black ink strokes (< 28 luma) so rank text stays crisp.
+ */
+export function buildShadowLiftRatioLut(boostPercent: number): Float32Array | null {
+  const boost = Math.max(0, Math.min(100, Math.round(boostPercent)));
+  if (boost <= 0) return null;
+  if (cachedShadowBoost === boost && cachedRatioLut) {
+    return cachedRatioLut;
+  }
+
+  const t = boost / 100;
+  const gamma = 1 / (1 + 1.5 * t);
+  const lut = new Float32Array(256);
+  lut[0] = 1;
+  for (let y = 1; y < 256; y++) {
+    const tInk = Math.min(1, y / 34);
+    const toe = tInk * tInk;
+    const lifted = Math.pow(y / 255, gamma) * 255;
+    const targetY = y + (lifted - y) * toe;
+    lut[y] = targetY / y;
+  }
+
+  cachedShadowBoost = boost;
+  cachedRatioLut = lut;
+  return lut;
+}
+
+/**
+ * Brighten shadowed regions of an RGBA buffer in-place while preserving color
+ * ratios (red vs black suits) and crisp dark rank strokes.
+ */
+export function enhanceLowLightRgbaInPlace(
+  data: Uint8ClampedArray,
+  boostPercent: number
+): void {
+  const lut = buildShadowLiftRatioLut(boostPercent);
+  if (!lut) return;
+
+  for (let i = 0; i < data.length; i += 4) {
+    const r = data[i];
+    const g = data[i + 1];
+    const b = data[i + 2];
+    const y = Math.min(255, Math.round(0.299 * r + 0.587 * g + 0.114 * b));
+    const ratio = lut[y];
+    if (ratio === 1) continue;
+    data[i] = Math.min(255, Math.round(r * ratio));
+    data[i + 1] = Math.min(255, Math.round(g * ratio));
+    data[i + 2] = Math.min(255, Math.round(b * ratio));
+  }
+}
+
 /**
  * Evaluate sharpness (discrete Laplacian variance), mean brightness, and bright
  * cardstock proportion inside an RGBA crop before submitting to VLM recognition.

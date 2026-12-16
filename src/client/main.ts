@@ -31,6 +31,8 @@ interface CameraPref {
   enabled: boolean;
   playerName: string;
   roiNorm: [number, number, number, number] | null;
+  shadowBoost?: number;
+  hwBrightness?: number;
 }
 
 interface SavedSettings {
@@ -610,6 +612,19 @@ function buildCameraTileElements(cam: DiscoveredCamera, seatName: string): Camer
         <button class="btn secondary small reset-btn">Reset</button>
       </div>
     </div>
+    <div class="cam-lighting-bar">
+      <label class="cam-light-ctrl" title="Software shadow lift brightens dark cards cupped inside hands without blowing out highlights">
+        <span>Shadow Lift</span>
+        <input class="shadow-boost-slider" type="range" min="0" max="100" step="5" value="0" />
+        <span class="shadow-boost-val">0%</span>
+      </label>
+      <label class="cam-light-ctrl" title="Hardware webcam brightness (supported UVC cameras)">
+        <span>Cam Bright</span>
+        <input class="hw-bright-slider" type="range" min="-64" max="64" step="1" value="0" disabled />
+        <span class="hw-bright-val">N/A</span>
+      </label>
+      <button class="btn secondary small torch-btn" type="button" disabled title="No LED flash on this camera — use Shadow Lift or Cam Bright">🔦 Flash</button>
+    </div>
     <div class="cam-tile-footer">
       <canvas class="cam-crop-thumb" width="116" height="76" tabindex="0" role="button" aria-label="Inspect captured frame"></canvas>
       <div class="cam-tile-meta">
@@ -636,6 +651,11 @@ function buildCameraTileElements(cam: DiscoveredCamera, seatName: string): Camer
     identifyBtn: root.querySelector(".identify-btn") as HTMLButtonElement,
     resetBtn: root.querySelector(".reset-btn") as HTMLButtonElement,
     freezeBtn: root.querySelector(".freeze-btn") as HTMLButtonElement,
+    shadowSlider: root.querySelector(".shadow-boost-slider") as HTMLInputElement,
+    shadowValueEl: root.querySelector(".shadow-boost-val") as HTMLSpanElement,
+    hwBrightSlider: root.querySelector(".hw-bright-slider") as HTMLInputElement,
+    hwBrightValueEl: root.querySelector(".hw-bright-val") as HTMLSpanElement,
+    torchBtn: root.querySelector(".torch-btn") as HTMLButtonElement,
   };
 }
 
@@ -765,6 +785,8 @@ async function reconcileCameraSessions(): Promise<void> {
         playerName: pref.playerName,
         roiNorm: pref.roiNorm,
         sensitivity: settings.sensitivity,
+        shadowBoost: pref.shadowBoost,
+        hwBrightness: pref.hwBrightness,
       },
       tileUi,
       {
@@ -782,6 +804,15 @@ async function reconcileCameraSessions(): Promise<void> {
         onRoiChange: (devId, roiNorm) => {
           if (settings.cameras[devId]) {
             settings.cameras[devId].roiNorm = roiNorm;
+            saveSettings();
+          }
+        },
+        onLightingChange: (devId, shadowBoost, hwBrightness) => {
+          if (settings.cameras[devId]) {
+            settings.cameras[devId].shadowBoost = shadowBoost;
+            if (typeof hwBrightness === "number") {
+              settings.cameras[devId].hwBrightness = hwBrightness;
+            }
             saveSettings();
           }
         },

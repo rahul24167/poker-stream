@@ -4,7 +4,10 @@ import { identifyCardsWithVlm, parseImageBase64Payload } from "../src/server/vlm
 import { executeDirectVlmIdentify } from "../src/vlm/clientCore.js";
 import { validateByokKeyFormat } from "../src/client/directRecognition.js";
 import { CardCornerGate, evaluateCvPredictions } from "../src/vlm/cardGate.js";
-import { assessBrowserCropQuality } from "../src/vlm/frameQuality.js";
+import {
+  assessBrowserCropQuality,
+  enhanceLowLightRgbaInPlace,
+} from "../src/vlm/frameQuality.js";
 import { PeelMotionDetector, computeRoiRect } from "../src/vlm/motion.js";
 import { parseAndNormalizeVlmResponse } from "../src/vlm/types.js";
 
@@ -610,5 +613,33 @@ describe("BYOK Key Format Validation", () => {
       validateByokKeyFormat("openai", "https://api.openai.com/v1", "sk-proj has spaces")
         .valid
     ).toBe(false);
+  });
+});
+
+describe("Low-Light Shadow Lift Enhancement", () => {
+  it("lifts shadowed cardstock while preserving dark black ink contrast and red suit hue", () => {
+    // Pixels: [black ink (10,10,10), dim shadowed card white (70,70,70), dim red heart (110,22,22)]
+    const raw = new Uint8ClampedArray([
+      10, 10, 10, 255,
+      70, 70, 70, 255,
+      110, 22, 22, 255,
+    ]);
+
+    const zeroCopy = new Uint8ClampedArray(raw);
+    enhanceLowLightRgbaInPlace(zeroCopy, 0);
+    expect(Array.from(zeroCopy)).toEqual(Array.from(raw));
+
+    const boosted = new Uint8ClampedArray(raw);
+    enhanceLowLightRgbaInPlace(boosted, 70);
+
+    // Black ink stays dark while shadowed white cardstock becomes substantially brighter
+    expect(boosted[0]).toBeLessThan(20);
+    expect(boosted[4]).toBeGreaterThan(125);
+    expect(boosted[4] - boosted[0]).toBeGreaterThan(raw[4] - raw[0]);
+
+    // Red suit preserves strong R > G color separation
+    expect(boosted[8]).toBeGreaterThan(raw[8]);
+    expect(boosted[8] - boosted[9]).toBeGreaterThan(85);
+    expect(boosted[11]).toBe(255);
   });
 });
