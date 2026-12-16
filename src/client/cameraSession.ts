@@ -41,12 +41,27 @@ export interface CameraTileElements {
   freezeBtn: HTMLButtonElement;
 }
 
+export interface CapturedPreviewInfo {
+  seatId: string;
+  playerName: string;
+  imageDataUrl: string;
+  width: number;
+  height: number;
+  reason: string;
+  capturedAt: string;
+  cardsText: string;
+  notes: string;
+  statusKind: "idle" | "moving" | "reading" | "confirmed" | "error";
+}
+
 export interface CameraSessionCallbacks {
   getConfig: () => RecognitionPayloadConfig;
   getRecognizer: () => CardRecognizer | null;
   onRoiChange: (deviceId: string, roiNorm: [number, number, number, number] | null) => void;
   onResult: (seatId: string, cards: VlmCardResult[], durationMs?: number) => void;
   onError: (seatId: string, message: string) => void;
+  onInspectCapture?: (info: CapturedPreviewInfo) => void;
+  onCaptureUpdated?: (info: CapturedPreviewInfo) => void;
 }
 
 const DEFAULT_PEEL_ROI: [number, number, number, number] = [0.15, 0.35, 0.85, 0.98];
@@ -123,6 +138,7 @@ export class BrowserCameraSession {
   private lastMotionEvalMs = -Infinity;
   private lastCvEvalMs = -Infinity;
   private lastCardRoi: Box | null = null;
+  private lastCapturedPreview: CapturedPreviewInfo | null = null;
 
   private isDrawingRoi = false;
   private dragStart: { x: number; y: number } | null = null;
@@ -276,6 +292,10 @@ export class BrowserCameraSession {
     this.ui.identifyBtn.disabled = !this.lastFrame;
     this.cards = [];
     this.lastCardRoi = null;
+    this.lastCapturedPreview = null;
+    this.cropPreviewCtx.clearRect(0, 0, this.ui.cropCanvas.width, this.ui.cropCanvas.height);
+    this.ui.cropCanvas.classList.remove("has-capture");
+    this.ui.cropCanvas.removeAttribute("title");
     this.resetDetectors();
     this.renderCards([]);
     this.setBadge("IDLE", "idle");
@@ -365,6 +385,19 @@ export class BrowserCameraSession {
       this.ui.roiBtn.classList.remove("active-mode");
       this.ui.roiBtn.textContent = "Set Zone";
       this.renderCanvas();
+    });
+
+    const inspectCapture = () => {
+      if (!this.lastCapturedPreview) return;
+      this.callbacks.onInspectCapture?.(this.lastCapturedPreview);
+    };
+
+    this.ui.cropCanvas.addEventListener("click", inspectCapture);
+    this.ui.cropCanvas.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        inspectCapture();
+      }
     });
   }
 
@@ -560,9 +593,29 @@ export class BrowserCameraSession {
     const captured = this.captureCrop(frameOverride);
     if (!captured) return;
 
+    const capturedAt = new Date().toLocaleTimeString();
+    const preview: CapturedPreviewInfo = {
+      seatId: this.seatId,
+      playerName: this.playerName,
+      imageDataUrl: captured.base64,
+      width: this.ui.cropCanvas.width,
+      height: this.ui.cropCanvas.height,
+      reason,
+      capturedAt,
+      cardsText: reason !== "manual" && !captured.quality.passed ? "Rejected" : "AI Reading...",
+      notes:
+        reason !== "manual" && !captured.quality.passed
+          ? `Skipped poor frame (${captured.quality.rejectReason}).`
+          : `Sending crop (${reason}) to ${this.callbacks.getConfig().provider}...`,
+      statusKind: reason !== "manual" && !captured.quality.passed ? "idle" : "reading",
+    };
+    this.lastCapturedPreview = preview;
+    this.ui.cropCanvas.classList.add("has-capture");
+    this.ui.cropCanvas.title = "Click to view full captured frame";
+
     if (reason !== "manual" && !captured.quality.passed) {
       this.setBadge("Rejected", "idle");
-      this.ui.notesText.textContent = `Skipped poor frame (${captured.quality.rejectReason}).`;
+      this.ui.notesText.textContent = preview.notes;
       return;
     }
 
@@ -594,23 +647,27 @@ export class BrowserCameraSession {
 
       const nextCards = result.cards;
       if (nextCards.length > 0) {
+        const cardsLabel = nextCards.map((c) => `${c.rank}${SUIT_UNICODE[c.suit]}`).join(" ");
         this.cards = nextCards;
         this.lastCardRoi = captured.roi;
         this.renderCards(nextCards);
-        this.setBadge(
-          nextCards.map((c) => `${c.rank}${SUIT_UNICODE[c.suit]}`).join(" "),
-          "confirmed"
-        );
+        this.setBadge(cardsLabel, "confirmed");
         this.ui.notesText.textContent = result.notes || `Identified (${reason}, ${result.via}).`;
+        preview.cardsText = cardsLabel;
+        preview.notes = this.ui.notesText.textContent;
+        preview.statusKind = "confirmed";
+        this.callbacks.onCaptureUpdated?.(preview);
         this.callbacks.onResult(this.seatId, nextCards, result.durationMs);
       } else if (reason !== "manual" && prevCards.length > 0) {
+        const cardsLabel = prevCards.map((c) => `${c.rank}${SUIT_UNICODE[c.suit]}`).join(" ");
         this.cards = prevCards;
         this.renderCards(prevCards);
-        this.setBadge(
-          prevCards.map((c) => `${c.rank}${SUIT_UNICODE[c.suit]}`).join(" "),
-          "confirmed"
-        );
+        this.setBadge(cardsLabel, "confirmed");
         this.ui.notesText.textContent = "Cards laid down · Preserving seat hand until Reset.";
+        preview.cardsText = cardsLabel;
+        preview.notes = this.ui.notesText.textContent;
+        preview.statusKind = "confirmed";
+        this.callbacks.onCaptureUpdated?.(preview);
       } else {
         this.cards = [];
         this.lastCardRoi = null;
@@ -618,6 +675,10 @@ export class BrowserCameraSession {
         this.setBadge("No Cards", "idle");
         this.ui.notesText.textContent =
           result.notes || "No readable card faces in Peel Zone.";
+        preview.cardsText = "No Cards";
+        preview.notes = this.ui.notesText.textContent;
+        preview.statusKind = "idle";
+        this.callbacks.onCaptureUpdated?.(preview);
       }
       this.renderCanvas();
     } catch (err) {
@@ -627,6 +688,10 @@ export class BrowserCameraSession {
       const msg = err instanceof Error ? err.message : String(err);
       this.setBadge("AI Error", "error");
       this.ui.notesText.textContent = `Error: ${msg}`;
+      preview.cardsText = "AI Error";
+      preview.notes = `Error: ${msg}`;
+      preview.statusKind = "error";
+      this.callbacks.onCaptureUpdated?.(preview);
       this.callbacks.onError(this.seatId, msg);
     } finally {
       if (this.abortController === controller) {

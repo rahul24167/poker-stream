@@ -12,6 +12,7 @@ import type { VlmCardResult, VlmConfigSummary, VlmProvider } from "../vlm/types.
 import {
   BrowserCameraSession,
   type CameraTileElements,
+  type CapturedPreviewInfo,
   type MotionSensitivity,
 } from "./cameraSession.js";
 import {
@@ -243,6 +244,48 @@ const motionSensitivityEl = document.getElementById("motionSensitivity") as HTML
 const testAiBtn = document.getElementById("testAiBtn") as HTMLButtonElement;
 const clearKeysBtn = document.getElementById("clearKeysBtn") as HTMLButtonElement;
 const vlmConfigHint = document.getElementById("vlmConfigHint") as HTMLDivElement;
+
+const captureModal = document.getElementById("captureModal") as HTMLDivElement;
+const captureModalBackdrop = document.getElementById("captureModalBackdrop") as HTMLDivElement;
+const captureModalClose = document.getElementById("captureModalClose") as HTMLButtonElement;
+const captureModalTitle = document.getElementById("captureModalTitle") as HTMLElement;
+const captureModalMeta = document.getElementById("captureModalMeta") as HTMLSpanElement;
+const captureModalImg = document.getElementById("captureModalImg") as HTMLImageElement;
+const captureModalCards = document.getElementById("captureModalCards") as HTMLSpanElement;
+const captureModalNotes = document.getElementById("captureModalNotes") as HTMLSpanElement;
+
+let activeModalImageUrl = "";
+
+function renderCaptureModalInfo(info: CapturedPreviewInfo): void {
+  captureModalTitle.textContent = `${info.playerName} — Captured Frame`;
+  captureModalMeta.textContent = `${info.width}×${info.height} · Trigger: ${info.reason} · ${info.capturedAt}`;
+  captureModalImg.src = info.imageDataUrl;
+  captureModalCards.textContent = info.cardsText;
+  captureModalCards.className =
+    info.statusKind === "idle" ? "status-pill" : `status-pill ${info.statusKind}`;
+  captureModalNotes.textContent = info.notes;
+}
+
+function openCaptureModal(info: CapturedPreviewInfo): void {
+  activeModalImageUrl = info.imageDataUrl;
+  renderCaptureModalInfo(info);
+  captureModal.hidden = false;
+  captureModalClose.focus();
+}
+
+function closeCaptureModal(): void {
+  captureModal.hidden = true;
+  activeModalImageUrl = "";
+  captureModalImg.removeAttribute("src");
+}
+
+captureModalBackdrop.addEventListener("click", closeCaptureModal);
+captureModalClose.addEventListener("click", closeCaptureModal);
+window.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape" && !captureModal.hidden) {
+    closeCaptureModal();
+  }
+});
 
 const cvCfg = createDefaultConfig();
 let cvRecognizer: CardRecognizer | null = null;
@@ -568,7 +611,7 @@ function buildCameraTileElements(cam: DiscoveredCamera, seatName: string): Camer
       </div>
     </div>
     <div class="cam-tile-footer">
-      <canvas class="cam-crop-thumb" width="116" height="76"></canvas>
+      <canvas class="cam-crop-thumb" width="116" height="76" tabindex="0" role="button" aria-label="Inspect captured frame"></canvas>
       <div class="cam-tile-meta">
         <div class="card-slots"></div>
         <p class="hint notes-text">Initializing camera...</p>
@@ -750,6 +793,14 @@ async function reconcileCameraSessions(): Promise<void> {
         onError: (_seatId, message) => {
           vlmConfigHint.textContent = message;
           vlmConfigHint.className = "cal-status error";
+        },
+        onInspectCapture: (info) => {
+          openCaptureModal(info);
+        },
+        onCaptureUpdated: (info) => {
+          if (!captureModal.hidden && activeModalImageUrl === info.imageDataUrl) {
+            renderCaptureModalInfo(info);
+          }
         },
       }
     );

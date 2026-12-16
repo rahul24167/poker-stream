@@ -192,6 +192,26 @@
       </aside>
     </main>
 
+    <div id="captureModal" class="capture-modal" role="dialog" aria-modal="true" aria-labelledby="captureModalTitle" hidden>
+      <div id="captureModalBackdrop" class="capture-modal-backdrop"></div>
+      <div class="capture-modal-card">
+        <div class="capture-modal-head">
+          <div class="capture-modal-heading">
+            <strong id="captureModalTitle">Captured Frame</strong>
+            <span id="captureModalMeta" class="cam-hw-label"></span>
+          </div>
+          <button id="captureModalClose" class="btn secondary small" aria-label="Close modal">Close ✕</button>
+        </div>
+        <div class="capture-modal-body">
+          <img id="captureModalImg" class="capture-modal-img" alt="Captured hole-card frame" />
+        </div>
+        <div class="capture-modal-foot">
+          <span id="captureModalCards" class="status-pill">Captured</span>
+          <span id="captureModalNotes" class="hint"></span>
+        </div>
+      </div>
+    </div>
+
     <script type="module" src="./main.ts"></script>
   </body>
 </html>

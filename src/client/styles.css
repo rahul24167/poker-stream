@@ -604,6 +604,93 @@ input[type="number"] {
   background: #07090d;
   border: 1px solid var(--border);
   border-radius: 6px;
+  transition: border-color 0.15s ease, transform 0.15s ease;
+}
+
+.cam-crop-thumb.has-capture {
+  cursor: zoom-in;
+}
+
+.cam-crop-thumb.has-capture:hover,
+.cam-crop-thumb.has-capture:focus-visible {
+  border-color: var(--blue);
+  transform: scale(1.03);
+  outline: none;
+}
+
+.capture-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.capture-modal[hidden] {
+  display: none;
+}
+
+.capture-modal-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(5, 8, 15, 0.8);
+  backdrop-filter: blur(4px);
+}
+
+.capture-modal-card {
+  position: relative;
+  z-index: 1;
+  width: min(920px, 94vw);
+  max-height: 92vh;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 14px 16px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+}
+
+.capture-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.capture-modal-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.capture-modal-body {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #07090d;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  max-height: 70vh;
+}
+
+.capture-modal-img {
+  display: block;
+  max-width: 100%;
+  max-height: 70vh;
+  object-fit: contain;
+}
+
+.capture-modal-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
 .cam-tile-meta {
