@@ -4,7 +4,6 @@ import { identifyCardsWithVlm, parseImageBase64Payload } from "../src/server/vlm
 import { executeDirectVlmIdentify } from "../src/vlm/clientCore.js";
 import { validateByokKeyFormat } from "../src/client/directRecognition.js";
 import { CardCornerGate, evaluateCvPredictions } from "../src/vlm/cardGate.js";
-import { RollingFrameBuffer } from "../src/vlm/frameBuffer.js";
 import {
   assessBrowserCropQuality,
   enhanceLowLightRgbaInPlace,
@@ -168,29 +167,6 @@ describe("PeelMotionDetector", () => {
     // Once canTrigger becomes true and stillness resumes, trigger fires immediately
     expect(det.update(tremor, null, 1150, true)).toMatchObject({ state: "settled", shouldTrigger: true });
   });
-
-  it("ignores persistent whole-frame ambient camera brightness flicker without foreground change", () => {
-    const det = new PeelMotionDetector({
-      motionStartMad: 2.8,
-      motionStopMad: 2.3,
-      minMotionFrames: 1,
-      settleFrames: 3,
-      settleMs: 180,
-      minCooldownMs: 1200,
-      gridW: 16,
-      gridH: 12,
-    });
-
-    const fA = makeSolidFrame(80, 60, 180);
-    const fB = makeSolidFrame(80, 60, 182.3); // subtle sensor flicker ~2.3 MAD globally, 0% bg diff >= 15
-    expect(det.update(fA, null, 0).state).toBe("idle");
-    for (let i = 1; i <= 10; i++) {
-      const step = det.update(i % 2 === 1 ? fB : fA, null, i * 60);
-      expect(step.state).toBe("idle");
-      expect(step.isForegroundMotion).toBe(false);
-      expect(step.shouldTrigger).toBe(false);
-    }
-  });
 });
 
 function makePred(
@@ -304,127 +280,6 @@ describe("CardCornerGate", () => {
       captureBest: false,
       shouldTrigger: true,
     });
-  });
-
-  it("rejects oversized bedsheet/background contours and suppresses triggers when motionActive is false", () => {
-    const gate = new CardCornerGate();
-    // 260x200 wrinkle on a 560x315 crop is larger than a real card corner -> rejected
-    const oversized = evaluateCvPredictions(
-      [makePred(true, 0.85, 0.9, 0.88, { x: 20, y: 20, w: 260, h: 200 })],
-      2.5,
-      560,
-      315,
-      true
-    );
-    expect(oversized.hasCorner).toBe(false);
-
-    // Real corner size, but motionActive is explicitly false (static ambient sensor noise)
-    const staticNoMotion = evaluateCvPredictions(
-      [makePred(true, 0.85, 0.9, 0.88, { x: 100, y: 40, w: 40, h: 80 })],
-      2.4,
-      560,
-      315,
-      false
-    );
-    expect(gate.update(staticNoMotion, 1000)).toMatchObject({
-      state: "watching",
-      shouldTrigger: false,
-    });
-  });
-
-  it("captures single-frame shape-only rapid peel followed immediately by card drop", () => {
-    const gate = new CardCornerGate();
-    // Single tilted/shadowed corner (rankScore=0.55, suitScore=0.58, conf=0.57) during gentle motion
-    const singleShape = evaluateCvPredictions([makePred(false, 0.55, 0.58, 0.57)], 1.6);
-    expect(singleShape.hasCorner).toBe(true);
-
-    const hit1 = gate.update(singleShape, 100);
-    expect(hit1.captureBest).toBe(true);
-
-    // Next check after 80ms sees cards already dropped flat back down
-    const dropped = evaluateCvPredictions([], 4.0);
-    const hit2 = gate.update(dropped, 180);
-    expect(hit2.shouldTrigger).toBe(true);
-    expect(hit2.state).toBe("cooldown");
-  });
-});
-
-describe("RollingFrameBuffer", () => {
-  it("selects the exposed card apex frame over post-drop settled frames and ignores empty dark motion", () => {
-    const buf = new RollingFrameBuffer(10, 1500);
-    const calmBase = makeSolidFrame(100, 80, 35);
-    const exposedApex = makeSolidFrame(100, 80, 35, { x0: 25, y0: 20, x1: 85, y1: 65, luma: 230 });
-    for (let y = 30; y < 55; y++) {
-      for (let x = 40; x < 46; x++) {
-        const p = (y * exposedApex.width + x) * 4;
-        exposedApex.data[p] = 15;
-        exposedApex.data[p + 1] = 15;
-        exposedApex.data[p + 2] = 15;
-      }
-    }
-    const postDropFlat = makeSolidFrame(100, 80, 36);
-
-    buf.push({
-      frame: calmBase,
-      timestampMs: 100,
-      mad: 0.4,
-      quality: assessBrowserCropQuality(calmBase),
-      candidateCount: 0,
-      acceptedCount: 0,
-      shapeCount: 0,
-      cvScore: 0,
-    });
-    buf.push({
-      frame: exposedApex,
-      timestampMs: 220,
-      mad: 8.5,
-      quality: assessBrowserCropQuality(exposedApex),
-      candidateCount: 1,
-      acceptedCount: 0,
-      shapeCount: 0,
-      cvScore: 0,
-    });
-    buf.push({
-      frame: postDropFlat,
-      timestampMs: 360,
-      mad: 1.0,
-      quality: assessBrowserCropQuality(postDropFlat),
-      candidateCount: 0,
-      acceptedCount: 0,
-      shapeCount: 0,
-      cvScore: 0,
-    });
-
-    const selected = buf.selectBestInWindow(180, 380);
-    expect(selected).not.toBeNull();
-    expect(selected!.hasCardEvidence).toBe(true);
-    expect(selected!.entry.timestampMs).toBe(220);
-
-    // Pure dark hand wave with zero white card delta or candidates sets hasCardEvidence = false
-    const emptyBuf = new RollingFrameBuffer(10, 1500);
-    const darkHand = makeSolidFrame(100, 80, 55);
-    emptyBuf.push({
-      frame: calmBase,
-      timestampMs: 100,
-      mad: 0.3,
-      quality: assessBrowserCropQuality(calmBase),
-      candidateCount: 0,
-      acceptedCount: 0,
-      shapeCount: 0,
-      cvScore: 0,
-    });
-    emptyBuf.push({
-      frame: darkHand,
-      timestampMs: 200,
-      mad: 9.0,
-      quality: assessBrowserCropQuality(darkHand),
-      candidateCount: 0,
-      acceptedCount: 0,
-      shapeCount: 0,
-      cvScore: 0,
-    });
-    const noCardSel = emptyBuf.selectBestInWindow(160, 250);
-    expect(noCardSel!.hasCardEvidence).toBe(false);
   });
 });
 

@@ -17,9 +17,9 @@ export interface BrowserQualityConfig {
 }
 
 export const DEFAULT_BROWSER_QUALITY_CONFIG: BrowserQualityConfig = {
-  minSharpness: 8,
+  minSharpness: 18,
   idealSharpness: 140,
-  minBrightness: 28,
+  minBrightness: 42,
   maxBrightness: 245,
 };
 
