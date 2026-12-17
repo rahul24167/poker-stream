@@ -155,6 +155,8 @@ export class BrowserCameraSession {
   private lastFrameTime = performance.now();
   private lastMotionEvalMs = -Infinity;
   private lastCvEvalMs = -Infinity;
+  private warmupUntilMs = 0;
+  private warmupCompleted = false;
   private lastCardRoi: Box | null = null;
   private lastCapturedPreview: CapturedPreviewInfo | null = null;
   private shadowBoost = 0;
@@ -404,6 +406,8 @@ export class BrowserCameraSession {
     this.prevMotionFrame = null;
     this.lastMotionEvalMs = -Infinity;
     this.lastCvEvalMs = -Infinity;
+    this.warmupUntilMs = performance.now() + 1000;
+    this.warmupCompleted = false;
     this.motionDetector.reset();
     this.cardGate.reset();
   }
@@ -610,7 +614,7 @@ export class BrowserCameraSession {
       enhanceLowLightRgbaInPlace(imgData.data, this.shadowBoost);
     }
     const res = analyzeFrame({ width: outW, height: outH, data: imgData.data }, this.cvCfg, recognizer);
-    const signal = evaluateCvPredictions(res.predictions, mad, outW, outH);
+    const signal = evaluateCvPredictions(res.predictions, mad, outW, outH, res.preprocessed);
     return this.cardGate.update(signal, nowMs, !this.isIdentifying);
   }
 
@@ -642,78 +646,96 @@ export class BrowserCameraSession {
         const useGate = cfg.cardGate && this.callbacks.getRecognizer() !== null;
         const isDup = isDuplicateVideoFrame(this.prevMotionFrame, this.lastFrame);
 
-        if (!isDup || now - this.lastMotionEvalMs >= 120) {
-          this.lastMotionEvalMs = now;
-          if (!isDup) {
-            this.prevMotionFrame = cloneFrame(this.lastFrame);
+        if (now < this.warmupUntilMs) {
+          if (!this.isIdentifying) {
+            this.setBadge("Calibrating...", "idle");
           }
-          this.lastMotionStep = this.motionDetector.update(
-            this.lastFrame,
-            this.roiNorm,
-            now,
-            !this.isIdentifying && !useGate
-          );
-          this.ui.madText.textContent = `MAD ${this.lastMotionStep.mad.toFixed(1)}`;
+          this.renderCanvas();
+        } else {
+          if (!this.warmupCompleted) {
+            this.warmupCompleted = true;
+            this.prevMotionFrame = cloneFrame(this.lastFrame);
+            this.lastMotionStep = this.motionDetector.update(
+              this.lastFrame,
+              this.roiNorm,
+              now,
+              false
+            );
+          }
 
-          if (!useGate) {
-            if (this.lastMotionStep.state === "moving" || this.lastMotionStep.state === "idle") {
-              this.bestCandidateFrame = null;
-              this.bestCandidateScore = -1;
-            } else if (this.lastMotionStep.state === "settling" || this.lastMotionStep.shouldTrigger) {
-              this.recordBestQualityCandidate(this.lastFrame);
+          if (!isDup || now - this.lastMotionEvalMs >= 120) {
+            this.lastMotionEvalMs = now;
+            if (!isDup) {
+              this.prevMotionFrame = cloneFrame(this.lastFrame);
+            }
+            this.lastMotionStep = this.motionDetector.update(
+              this.lastFrame,
+              this.roiNorm,
+              now,
+              !this.isIdentifying && !useGate
+            );
+            this.ui.madText.textContent = `MAD ${this.lastMotionStep.mad.toFixed(1)}`;
+
+            if (!useGate) {
+              if (this.lastMotionStep.state === "moving" || this.lastMotionStep.state === "idle") {
+                this.bestCandidateFrame = null;
+                this.bestCandidateScore = -1;
+              } else if (this.lastMotionStep.state === "settling" || this.lastMotionStep.shouldTrigger) {
+                this.recordBestQualityCandidate(this.lastFrame);
+              }
             }
           }
-        }
 
-        if (useGate && now - this.lastCvEvalMs >= 70) {
-          this.lastCvEvalMs = now;
-          this.lastGateStep = this.evaluateCardGate(this.lastFrame, this.lastMotionStep.mad, now);
-          if (this.lastGateStep.resetBest) {
+          if (useGate && now - this.lastCvEvalMs >= 70) {
+            this.lastCvEvalMs = now;
+            this.lastGateStep = this.evaluateCardGate(this.lastFrame, this.lastMotionStep.mad, now);
+            if (this.lastGateStep.resetBest) {
+              this.bestCandidateFrame = null;
+              this.bestCandidateScore = -1;
+            } else if (
+              this.lastGateStep.captureBest ||
+              (this.lastGateStep.signal.hasCorner &&
+                (this.lastGateStep.state === "bursting" || this.lastGateStep.shouldTrigger))
+            ) {
+              this.recordBestQualityCandidate(this.lastFrame, this.lastGateStep.signal);
+            }
+          }
+
+          if (!this.isIdentifying) {
+            if (useGate && this.lastGateStep.state === "bursting") {
+              const corners = this.lastGateStep.signal.acceptedCount;
+              this.setBadge(corners >= 2 ? "2 Cards Visible" : "Wait 2nd Card...", "moving");
+            } else if (this.lastMotionStep.state === "moving") {
+              this.setBadge("Movement", "moving");
+            } else if (this.lastMotionStep.state === "settling") {
+              this.setBadge(useGate ? "Watching" : "Capturing", useGate ? "idle" : "moving");
+            } else if (this.cards.length > 0) {
+              this.setBadge(
+                this.cards.map((c) => `${c.rank}${SUIT_UNICODE[c.suit]}`).join(" "),
+                "confirmed"
+              );
+            } else if (this.lastCapturedPreview) {
+              this.setBadge(this.lastCapturedPreview.cardsText, "idle");
+            } else {
+              this.setBadge("IDLE", "idle");
+            }
+          }
+
+          this.renderCanvas();
+
+          if (useGate && this.lastGateStep.shouldTrigger && !this.isIdentifying) {
+            const best = this.bestCandidateFrame ?? this.lastFrame;
+            this.lastGateStep = { ...this.lastGateStep, shouldTrigger: false };
             this.bestCandidateFrame = null;
             this.bestCandidateScore = -1;
-          } else if (
-            this.lastGateStep.captureBest ||
-            (this.lastGateStep.signal.hasCorner &&
-              (this.lastGateStep.state === "bursting" || this.lastGateStep.shouldTrigger))
-          ) {
-            this.recordBestQualityCandidate(this.lastFrame, this.lastGateStep.signal);
+            void this.submitFrame("card visible", best);
+          } else if (!useGate && cfg.autoSettle && this.lastMotionStep.shouldTrigger && !this.isIdentifying) {
+            const best = this.bestCandidateFrame ?? this.lastFrame;
+            this.lastMotionStep = { ...this.lastMotionStep, shouldTrigger: false };
+            this.bestCandidateFrame = null;
+            this.bestCandidateScore = -1;
+            void this.submitFrame("peel settled", best);
           }
-        }
-
-        if (!this.isIdentifying) {
-          if (useGate && this.lastGateStep.state === "bursting") {
-            const corners = this.lastGateStep.signal.acceptedCount;
-            this.setBadge(corners >= 2 ? "2 Cards Visible" : "Wait 2nd Card...", "moving");
-          } else if (this.lastMotionStep.state === "moving") {
-            this.setBadge("Movement", "moving");
-          } else if (this.lastMotionStep.state === "settling") {
-            this.setBadge("Capturing", "moving");
-          } else if (this.cards.length > 0) {
-            this.setBadge(
-              this.cards.map((c) => `${c.rank}${SUIT_UNICODE[c.suit]}`).join(" "),
-              "confirmed"
-            );
-          } else if (this.lastCapturedPreview) {
-            this.setBadge(this.lastCapturedPreview.cardsText, "idle");
-          } else {
-            this.setBadge("IDLE", "idle");
-          }
-        }
-
-        this.renderCanvas();
-
-        if (useGate && this.lastGateStep.shouldTrigger && !this.isIdentifying) {
-          const best = this.bestCandidateFrame ?? this.lastFrame;
-          this.lastGateStep = { ...this.lastGateStep, shouldTrigger: false };
-          this.bestCandidateFrame = null;
-          this.bestCandidateScore = -1;
-          void this.submitFrame("card visible", best);
-        } else if (!useGate && cfg.autoSettle && this.lastMotionStep.shouldTrigger && !this.isIdentifying) {
-          const best = this.bestCandidateFrame ?? this.lastFrame;
-          this.lastMotionStep = { ...this.lastMotionStep, shouldTrigger: false };
-          this.bestCandidateFrame = null;
-          this.bestCandidateScore = -1;
-          void this.submitFrame("peel settled", best);
         }
       }
     }

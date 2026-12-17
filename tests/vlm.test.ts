@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { CardPrediction } from "../src/cv/types.js";
+import type { CardPrediction, PreprocessedFrame } from "../src/cv/types.js";
 import { identifyCardsWithVlm, parseImageBase64Payload } from "../src/server/vlmClient.js";
 import { buildPokerPrompt, executeDirectVlmIdentify } from "../src/vlm/clientCore.js";
 import { validateByokKeyFormat } from "../src/client/directRecognition.js";
@@ -333,6 +333,61 @@ describe("CardCornerGate", () => {
 
     expect(goodTwo).toBeGreaterThan(sharpOne);
     expect(sharpOne).toBeGreaterThan(blurryTwo);
+  });
+
+  it("ignores rejected shapes, single-frame mid-confidence flickers, and non-cardstock skin/dark patches", () => {
+    // 2 rejected (!accepted) predictions must NOT open gate on their own
+    const rejectedOnly = evaluateCvPredictions(
+      [
+        makePred(false, 0.56, 0.6, 0.58, { x: 40, y: 40, w: 30, h: 60 }),
+        makePred(false, 0.57, 0.62, 0.59, { x: 90, y: 40, w: 30, h: 60 }),
+      ],
+      4.5,
+      560,
+      315
+    );
+    expect(rejectedOnly.hasCorner).toBe(false);
+
+    // Mid-confidence hit (0.74 < 0.80) must require 2 consecutive hits instead of 1-frame flicker
+    const gate = new CardCornerGate();
+    const mid = evaluateCvPredictions([makePred(true, 0.73, 0.75, 0.74)], 4.0);
+    expect(gate.update(mid, 100)).toMatchObject({ state: "watching", shouldTrigger: false });
+    expect(gate.update(mid, 180)).toMatchObject({ state: "bursting", captureBest: true });
+
+    // Cardstock check rejects saturated/dark skin patch around corner, accepts clean dim white cardstock
+    const mkPrep = (bgGray: number, bgSat: number): PreprocessedFrame => {
+      const width = 120;
+      const height = 120;
+      const total = width * height;
+      const gray = new Uint8Array(total).fill(bgGray);
+      const sat = new Uint8Array(total).fill(bgSat);
+      const strokeMask = new Uint8Array(total);
+      for (let y = 35; y < 75; y++) {
+        for (let x = 42; x < 54; x++) {
+          gray[y * width + x] = 20;
+          strokeMask[y * width + x] = 255;
+        }
+      }
+      return {
+        width,
+        height,
+        rgba: new Uint8ClampedArray(total * 4),
+        gray,
+        sat,
+        strokeMask,
+        paperBg: new Float32Array(total).fill(bgGray),
+        darkRatio: new Float32Array(total),
+      };
+    };
+
+    const pred = makePred(true, 0.88, 0.9, 0.89, { x: 38, y: 30, w: 28, h: 60 });
+    const skinPrep = mkPrep(135, 110); // high saturation (hand/skin/wood)
+    const darkPrep = mkPrep(55, 20); // too dark (felt/shadow)
+    const cardPrep = mkPrep(90, 30); // dim clean white cardstock
+
+    expect(evaluateCvPredictions([pred], 4.0, 120, 120, skinPrep).hasCorner).toBe(false);
+    expect(evaluateCvPredictions([pred], 4.0, 120, 120, darkPrep).hasCorner).toBe(false);
+    expect(evaluateCvPredictions([pred], 4.0, 120, 120, cardPrep).hasCorner).toBe(true);
   });
 });
 
