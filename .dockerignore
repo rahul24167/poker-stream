@@ -1,9 +1,6 @@
 node_modules
 dist
-capture-service
-captures
 .git
-.pytest_cache
 templates/deck
 .env
 .env.*

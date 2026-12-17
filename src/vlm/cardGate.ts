@@ -1,10 +1,15 @@
 import type { CardPrediction } from "../cv/types.js";
+import type { BrowserQualityMetrics } from "./frameQuality.js";
 
 export type CardGateState = "watching" | "bursting" | "cooldown";
 
 export interface CardGateConfig {
-  /** Window (ms) after first corner sighting to collect frames and pick the sharpest/highest-score peak. */
+  /** Fallback max window (ms) when waiting for a 2nd card corner before submitting a 1-corner crop. */
   burstWindowMs: number;
+  /** Shorter settle window (ms) once 2+ confident card corners appear during a burst. */
+  twoCornerSettleMs?: number;
+  /** Minimum confident corners treated as a complete multi-card peel (default 2). */
+  targetCornerCount?: number;
   /** Minimum delay (ms) between automatic triggers. */
   cooldownMs: number;
   /** Consecutive CV checks with corner candidates required to start burst (bypassed by strong accepted hits). */
@@ -32,11 +37,29 @@ export interface CardGateStepResult {
 
 export function createDefaultCardGateConfig(): CardGateConfig {
   return {
-    burstWindowMs: 220,
+    burstWindowMs: 600,
+    twoCornerSettleMs: 150,
+    targetCornerCount: 2,
     cooldownMs: 1250,
     minHitsToStart: 2,
     clearFramesToRearm: 1,
   };
+}
+
+/**
+ * Score a burst candidate frame so passing quality frames always outrank failing ones,
+ * 2-corner frames always outrank 1-corner frames, and sharpness/quality breaks ties.
+ */
+export function computeBurstCandidateScore(
+  quality: Pick<BrowserQualityMetrics, "passed" | "overallScore">,
+  signal: Pick<CardGateFrameSignal, "acceptedCount" | "shapeCount">
+): number {
+  return (
+    (quality.passed ? 100 : 0) +
+    signal.acceptedCount * 10 +
+    signal.shapeCount * 2 +
+    quality.overallScore
+  );
 }
 
 function isPlausibleCorner(
@@ -106,6 +129,7 @@ export class CardCornerGate {
   private clearStreak = 0;
   private dropFrames = 0;
   private burstStartMs = 0;
+  private twoCornerSeenAtMs: number | null = null;
   private bestScore = -Infinity;
   private lastTriggerMs = -Infinity;
   private lastMotionMs = -Infinity;
@@ -118,6 +142,7 @@ export class CardCornerGate {
     this.clearStreak = 0;
     this.dropFrames = 0;
     this.burstStartMs = 0;
+    this.twoCornerSeenAtMs = null;
     this.bestScore = -Infinity;
     this.lastTriggerMs = -Infinity;
     this.lastMotionMs = -Infinity;
@@ -132,6 +157,9 @@ export class CardCornerGate {
     nowMs: number,
     canTrigger = true
   ): CardGateStepResult {
+    const targetCornerCount = Math.max(1, this.cfg.targetCornerCount ?? 2);
+    const twoCornerSettleMs = Math.max(0, this.cfg.twoCornerSettleMs ?? 150);
+
     if (signal.mad >= 2.2) {
       this.lastMotionMs = nowMs;
     }
@@ -144,6 +172,7 @@ export class CardCornerGate {
         if (strongImmediate || this.hitStreak >= this.cfg.minHitsToStart) {
           this.state = "bursting";
           this.burstStartMs = nowMs;
+          this.twoCornerSeenAtMs = signal.acceptedCount >= targetCornerCount ? nowMs : null;
           this.bestScore = signal.score;
           this.dropFrames = 0;
           return {
@@ -177,6 +206,9 @@ export class CardCornerGate {
       let captureBest = false;
       if (signal.hasCorner) {
         this.dropFrames = 0;
+        if (this.twoCornerSeenAtMs === null && signal.acceptedCount >= targetCornerCount) {
+          this.twoCornerSeenAtMs = nowMs;
+        }
         if (signal.score >= this.bestScore) {
           this.bestScore = signal.score;
           captureBest = true;
@@ -185,14 +217,21 @@ export class CardCornerGate {
         this.dropFrames++;
       }
 
-      const burstExpired = nowMs - this.burstStartMs >= this.cfg.burstWindowMs;
+      const twoCornerSettled =
+        this.twoCornerSeenAtMs !== null && nowMs - this.twoCornerSeenAtMs >= twoCornerSettleMs;
+      const maxWaitMs =
+        this.twoCornerSeenAtMs !== null
+          ? this.cfg.burstWindowMs + twoCornerSettleMs
+          : this.cfg.burstWindowMs;
+      const burstExpired = nowMs - this.burstStartMs >= maxWaitMs;
       const quickDrop = !signal.hasCorner && this.dropFrames >= 1;
 
-      if (canTrigger && (burstExpired || quickDrop)) {
+      if (canTrigger && (twoCornerSettled || burstExpired || quickDrop)) {
         this.state = "cooldown";
         this.lastTriggerMs = nowMs;
         this.hitStreak = 0;
         this.dropFrames = 0;
+        this.twoCornerSeenAtMs = null;
         this.bestScore = -Infinity;
         this.clearStreak = signal.hasCorner ? 0 : 1;
         return {
@@ -227,6 +266,7 @@ export class CardCornerGate {
       this.state = "watching";
       this.hitStreak = 0;
       this.dropFrames = 0;
+      this.twoCornerSeenAtMs = null;
       this.bestScore = -Infinity;
       return {
         state: this.state,

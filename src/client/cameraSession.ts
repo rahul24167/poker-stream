@@ -2,7 +2,13 @@ import { SUIT_UNICODE, createDefaultConfig } from "../cv/config.js";
 import { analyzeFrame } from "../cv/pipeline.js";
 import type { CardRecognizer } from "../cv/recognizer.js";
 import type { Box, RgbaFrame } from "../cv/types.js";
-import { CardCornerGate, evaluateCvPredictions, type CardGateStepResult } from "../vlm/cardGate.js";
+import {
+  CardCornerGate,
+  computeBurstCandidateScore,
+  evaluateCvPredictions,
+  type CardGateFrameSignal,
+  type CardGateStepResult,
+} from "../vlm/cardGate.js";
 import {
   DEFAULT_BROWSER_QUALITY_CONFIG,
   assessBrowserCropQuality,
@@ -665,14 +671,19 @@ export class BrowserCameraSession {
           if (this.lastGateStep.resetBest) {
             this.bestCandidateFrame = null;
             this.bestCandidateScore = -1;
-          } else if (this.lastGateStep.captureBest) {
-            this.recordBestQualityCandidate(this.lastFrame);
+          } else if (
+            this.lastGateStep.captureBest ||
+            (this.lastGateStep.signal.hasCorner &&
+              (this.lastGateStep.state === "bursting" || this.lastGateStep.shouldTrigger))
+          ) {
+            this.recordBestQualityCandidate(this.lastFrame, this.lastGateStep.signal);
           }
         }
 
         if (!this.isIdentifying) {
           if (useGate && this.lastGateStep.state === "bursting") {
-            this.setBadge("Card Visible", "moving");
+            const corners = this.lastGateStep.signal.acceptedCount;
+            this.setBadge(corners >= 2 ? "2 Cards Visible" : "Wait 2nd Card...", "moving");
           } else if (this.lastMotionStep.state === "moving") {
             this.setBadge("Movement", "moving");
           } else if (this.lastMotionStep.state === "settling") {
@@ -720,11 +731,14 @@ export class BrowserCameraSession {
     };
   }
 
-  private recordBestQualityCandidate(frame: RgbaFrame): void {
+  private recordBestQualityCandidate(frame: RgbaFrame, signal?: CardGateFrameSignal): void {
     const roi = computeRoiRect(frame.width, frame.height, this.roiNorm);
     const q = assessBrowserCropQuality(frame, roi, this.getQualityConfig());
-    if (q.overallScore > this.bestCandidateScore) {
-      this.bestCandidateScore = q.overallScore;
+    const score = signal
+      ? computeBurstCandidateScore(q, signal)
+      : (q.passed ? 100 : 0) + q.overallScore;
+    if (score > this.bestCandidateScore) {
+      this.bestCandidateScore = score;
       this.bestCandidateFrame = cloneFrame(frame);
     }
   }

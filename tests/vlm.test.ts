@@ -1,9 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { CardPrediction } from "../src/cv/types.js";
 import { identifyCardsWithVlm, parseImageBase64Payload } from "../src/server/vlmClient.js";
-import { executeDirectVlmIdentify } from "../src/vlm/clientCore.js";
+import { buildPokerPrompt, executeDirectVlmIdentify } from "../src/vlm/clientCore.js";
 import { validateByokKeyFormat } from "../src/client/directRecognition.js";
-import { CardCornerGate, evaluateCvPredictions } from "../src/vlm/cardGate.js";
+import {
+  CardCornerGate,
+  computeBurstCandidateScore,
+  evaluateCvPredictions,
+} from "../src/vlm/cardGate.js";
 import {
   assessBrowserCropQuality,
   enhanceLowLightRgbaInPlace,
@@ -67,6 +71,13 @@ describe("VLM Response Normalization", () => {
 
   it("throws on malformed JSON", () => {
     expect(() => parseAndNormalizeVlmResponse("not json at all", 2)).toThrow(/invalid JSON/);
+  });
+
+  it("prompts VLMs to scan for both overlapping hole cards without guessing empty tables", () => {
+    const prompt = buildPokerPrompt(2);
+    expect(prompt).toMatch(/TWO overlapping or fanned hole cards/i);
+    expect(prompt).toMatch(/do NOT stop after reading only the first/i);
+    expect(prompt).toMatch(/readableCardFaces/);
   });
 
   it("clears hallucinated cards when readableCardFaces is false", () => {
@@ -280,6 +291,48 @@ describe("CardCornerGate", () => {
       captureBest: false,
       shouldTrigger: true,
     });
+  });
+
+  it("holds up to 600ms waiting for a 2nd corner, closes in 150ms when 2 appear, and falls back to 1 corner", () => {
+    const gate = new CardCornerGate();
+    const oneCorner = evaluateCvPredictions([makePred(true, 0.85, 0.88, 0.86)], 4.0);
+    const twoCorners = evaluateCvPredictions(
+      [makePred(true, 0.84, 0.88, 0.86), makePred(true, 0.8, 0.82, 0.81)],
+      1.0
+    );
+
+    // 1 corner opens burst at t=100; remains open at t=400 (> old 220ms) waiting for 2nd card
+    expect(gate.update(oneCorner, 100)).toMatchObject({ state: "bursting", shouldTrigger: false });
+    expect(gate.update(oneCorner, 400)).toMatchObject({ state: "bursting", shouldTrigger: false });
+
+    // 2nd corner appears at t=450 -> closes quickly 150ms later at t=600 (before 700ms fallback)
+    expect(gate.update(twoCorners, 450)).toMatchObject({ state: "bursting", captureBest: true, shouldTrigger: false });
+    expect(gate.update(twoCorners, 520)).toMatchObject({ state: "bursting", shouldTrigger: false });
+    expect(gate.update(twoCorners, 600)).toMatchObject({ state: "cooldown", shouldTrigger: true });
+
+    // Fallback test: if 2nd corner never appears, still submits 1-corner crop after 600ms
+    gate.reset();
+    expect(gate.update(oneCorner, 1000)).toMatchObject({ state: "bursting", shouldTrigger: false });
+    expect(gate.update(oneCorner, 1550)).toMatchObject({ state: "bursting", shouldTrigger: false });
+    expect(gate.update(oneCorner, 1600)).toMatchObject({ state: "cooldown", shouldTrigger: true });
+  });
+
+  it("prefers passing 2-corner burst candidates over sharper 1-corner frames, and rejects failing frames", () => {
+    const sharpOne = computeBurstCandidateScore(
+      { passed: true, overallScore: 0.95 },
+      { acceptedCount: 1, shapeCount: 0 }
+    );
+    const goodTwo = computeBurstCandidateScore(
+      { passed: true, overallScore: 0.72 },
+      { acceptedCount: 2, shapeCount: 0 }
+    );
+    const blurryTwo = computeBurstCandidateScore(
+      { passed: false, overallScore: 0.45 },
+      { acceptedCount: 2, shapeCount: 0 }
+    );
+
+    expect(goodTwo).toBeGreaterThan(sharpOne);
+    expect(sharpOne).toBeGreaterThan(blurryTwo);
   });
 });
 

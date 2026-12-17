@@ -66,13 +66,17 @@ export function parseImageBase64Payload(imageBase64: string): {
 
 export function buildPokerPrompt(maxCards: number, hint?: string): string {
   const lines = [
-    `Inspect this poker peel-zone crop and identify up to ${maxCards} playing cards ONLY if a printed card corner (rank and suit) is clearly legible.`,
-    '1. In "notes": briefly describe what is actually visible (e.g. blank surface, wall, hand/backs only, or each legible card corner from left to right with ink color, rank, and suit).',
-    '2. Set "readableCardFaces" to true ONLY if a playing-card rank character AND suit symbol are unmistakably visible; false otherwise (never guess cards from blurry objects, walls, or card edges).',
-    '3. Populate "cards" from left to right matching only clearly legible cards in "notes":',
-    '- If "readableCardFaces" is false, "cards" MUST be [].',
+    `Inspect this poker peel-zone crop and identify up to ${maxCards} face-up playing cards.`,
+    maxCards >= 2
+      ? "A player normally peels TWO overlapping or fanned hole cards (one partially behind or beside the other, often with one corner dimmer or closer to fingers). Carefully scan the ENTIRE crop for BOTH card corners—do NOT stop after reading only the first or brightest card."
+      : "Carefully scan the crop for a legible playing-card corner.",
+    '1. In "notes": briefly describe what is actually visible (empty felt, wall, hands/card backs only, OR describe EVERY visible card corner from left to right with ink color, rank, and suit—explicitly checking behind/beside the front card for a second fanned card).',
+    '2. Set "readableCardFaces" to true if at least one playing-card corner (rank and suit pip) is legible; false ONLY if no printed card face is readable (empty felt, wall, hands, or face-down backs only).',
+    '3. Populate "cards" from left to right matching EVERY legible card described in "notes":',
+    '- If "readableCardFaces" is false, "cards" MUST be []. Never invent unseen cards.',
+    `- If ${maxCards >= 2 ? "two" : "multiple"} fanned or overlapping cards are visible, include ALL legible cards (up to ${maxCards}) even if the underneath card is partially shadowed or near a finger edge.`,
     "- clubs = black three-lobed clover; spades = black pointed leaf with stem; diamonds = red diamond polygon; hearts = red heart with rounded top lobes.",
-    "- Distinguish carefully between similar ranks (e.g. ten vs single digit, face cards J/Q/K, curved digits, six vs nine).",
+    "- Distinguish carefully between similar ranks (10 has two digits '1'+'0', face cards J/Q/K, 6 vs 9, 3 vs 8).",
     "- confidence must be between 0.0 and 1.0.",
     "- boxNorm (optional): [x0, y0, x1, y1] normalized 0.0..1.0 around each card corner, or null.",
   ];
@@ -422,7 +426,7 @@ async function callAnthropic(
             },
             {
               type: "text",
-              text: `${prompt}\n\nRespond ONLY with a single JSON object (no markdown fences) matching {"cards":[{"rank":"A|K|Q|J|10|9|8|7|6|5|4|3|2","suit":"spades|hearts|diamonds|clubs","confidence":0.0}],"notes":"brief observation"}.`,
+              text: `${prompt}\n\nRespond ONLY with a single JSON object (no markdown fences) matching {"notes":"brief observation","readableCardFaces":true,"cards":[{"rank":"A|K|Q|J|10|9|8|7|6|5|4|3|2","suit":"spades|hearts|diamonds|clubs","confidence":0.95}]}.`,
             },
           ],
         },
